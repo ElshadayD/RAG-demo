@@ -1,12 +1,9 @@
 streamlit
-torch
-transformers>=5.0.0,<6.0.0
-tokenizers>=0.22.0
-sentence-transformers
 faiss-cpu
 numpy
 PyMuPDF
+sentence-transformers
+torch
 accelerate
-peft
-safetensors
-jinja2
+peft>=0.18.1
+transformers @ git+https://github.com/huggingface/transformers.git@main
