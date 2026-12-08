@@ -1,0 +1,10 @@
+streamlit>=1.40.0
+numpy<3
+faiss-cpu
+sentence-transformers
+pymupdf
+tqdm
+transformers>=4.45.0,<5.0.0
+accelerate
+safetensors
+torch
