@@ -73,14 +73,21 @@ st.markdown("""
         margin-bottom: 1.5rem;
     }
 
-    .answer-box {
-        background: #f0f7ff;
-        border-left: 4px solid #2563eb;
-        padding: 18px;
-        border-radius: 8px;
-        line-height: 1.9;
-        font-size: 1.05rem;
-    }
+ .answer-box {
+    background: #f0f7ff !important;
+    color: #172554 !important;
+    border-left: 4px solid #2563eb;
+    padding: 18px;
+    border-radius: 8px;
+    line-height: 1.9;
+    font-size: 1.05rem;
+}
+
+.answer-box p,
+.answer-box span,
+.answer-box div {
+    color: #172554 !important;
+}
 
     .disclaimer {
         color: #64748b;
