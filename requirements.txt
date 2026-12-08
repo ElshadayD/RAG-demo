@@ -1,6 +1,5 @@
 streamlit
-pymupdf
+PyMuPDF
 numpy
 scikit-learn
-huggingface-hub
-llama-cpp-python==0.3.16
+llama-cpp-python
