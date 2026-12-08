@@ -29,11 +29,14 @@ if DEVICE == "cpu":
 
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 
-CHUNK_SIZE = 400          # approximate word count
-CHUNK_OVERLAP = 100       # approximate word overlap
-TOP_K = 5
+CHUNK_SIZE = 200          # approximate word count (small model: keep chunks short)
+CHUNK_OVERLAP = 40        # approximate word overlap
+TOP_K = 3
+DEFAULT_MIN_SCORE = 0.30  # below this, retrieval is treated as "not found"
 MAX_GEN_TOKENS = 256
-MAX_CONTEXT_CHARS = 11000
+MAX_CONTEXT_CHARS = 4500
+LABEL_ONLY = {"አዎንታዊ","አሉታዊ","ገለልተኛ","አዎ","አይ"}  # sentiment/yes-no labels = not a real answer
+NOT_FOUND = "በተጫኑት ሰነዶች ውስጥ ለዚህ ጥያቄ ተዛማጅ መረጃ አልተገኘም።"
 
 st.set_page_config(
     page_title="Amharic Legal RAG Assistant",
@@ -202,11 +205,11 @@ def construct_prompt(query: str, retrieved: List[Dict[str, Any]]) -> str:
 
     context = "\n\n---\n\n".join(context_parts)
     return (
-        "ከታች የቀረቡትን የሰነድ ክፍሎች ብቻ በመመርኮዝ የተጠቃሚውን ጥያቄ ይመልሱ። "
-        "መልሱ በአማርኛ፣ አጭር፣ ግልጽ እና በቀረበው አውድ ላይ የተመሰረተ ይሁን። "
-        "መረጃው በሰነዶቹ ውስጥ ከሌለ በግልጽ ሁኔታ እንደሌለ ይግለጹ፤ መረጃ አትፍጠሩ። "
-        "ይህ ስርዓት ለምርምር ማሳያ ብቻ ነው፤ ሙያዊ የሕግ ምክር አይደለም።\n\n"
-        f"አውድ:\n{context}\n\nጥያቄ:\n{query}\n\nመልስ:"
+        f"አውድ:\n{context}\n\n"
+        f"ጥያቄ: {query}\n\n"
+        "ከላይ ባለው አውድ ብቻ በመመርኮዝ ለጥያቄው በአማርኛ በአንድ ወይም በሁለት ሙሉ ዓረፍተ ነገር ይመልሱ። "
+        "መልሱ በአውዱ ውስጥ ከሌለ \"መረጃው በሰነዱ ውስጥ አልተገኘም\" ይበሉ። ይህ ጥያቄ-መልስ ተግባር እንጂ የስሜት ትንተና አይደለም።\n\n"
+        "መልስ:"
     )
 
 
@@ -214,7 +217,7 @@ def generate_answer(tokenizer, generator_model, prompt: str) -> str:
     messages = [
         {
             "role": "system",
-            "content": "እርስዎ በአማርኛ የሚመልሱ የሕግ ሰነዶች ረዳት ነዎት። በተሰጠው አውድ ላይ ብቻ ይመስረቱ።"
+            "content": "እርስዎ በአማርኛ የሚመልሱ የሕግ ሰነዶች ጥያቄ-መልስ ረዳት ነዎት። ሁልጊዜ ሙሉ ዓረፍተ ነገር ይመልሱ። በተሰጠው አውድ ላይ ብቻ ይመስረቱ፤ መረጃ አትፍጠሩ።"
         },
         {"role": "user", "content": prompt}
     ]
@@ -306,32 +309,51 @@ def build_index(uploaded_files, container):
     return store
 
 
-def answer_question(question: str, store: Dict[str, Any], container):
+def extractive_answer(embedder, question, retrieved, n=2):
+    """Fallback: the sentences of the best passage that are closest to the question."""
+    sents = sentence_split_amharic(retrieved[0]["meta"]["text"])
+    if len(sents) <= n:
+        return " ".join(sents)
+    q = embed_texts(embedder, [question])
+    v = embed_texts(embedder, sents)
+    top = sorted(np.argsort(-(v @ q.T).ravel())[:n])
+    return " ".join(sents[i] for i in top)
+
+
+def answer_question(question: str, store: Dict[str, Any], container, min_score: float = DEFAULT_MIN_SCORE):
     progress = Progress(container)
     embedder = get_embedder()
-    progress(0.05, "Loading the Amharic answer-generation model (first question only)...")
-    tokenizer, model = get_generator()
 
     progress(0.10, "Encoding your question...")
     query_vector = embed_texts(embedder, [question])
-    progress(0.38, "Searching the FAISS document index...")
+    progress(0.30, "Searching the FAISS document index...")
     k = min(TOP_K, store["index"].ntotal)
     scores, indices = store["index"].search(query_vector, k)
     retrieved = [
         {"meta": store["metadata"][idx], "score": float(score)}
         for score, idx in zip(scores[0].tolist(), indices[0].tolist()) if idx >= 0
     ]
-    progress(0.48, f"Retrieved {len(retrieved)} relevant passages. Preparing context...")
-    prompt = construct_prompt(question, retrieved)
-    progress(0.55, "Generating an answer with the Amharic language model...")
-    answer = generate_answer(tokenizer, model, prompt)
-    progress.clear()
-
     rows = [
         {"#": i, "Source file": r["meta"]["source"], "Page": r["meta"]["page"],
          "Similarity": round(r["score"], 4), "Retrieved text": r["meta"]["text"][:700]}
         for i, r in enumerate(retrieved, start=1)
     ]
+
+    # Weak retrieval: do not let the small model guess.
+    if not retrieved or retrieved[0]["score"] < min_score:
+        progress.clear()
+        return NOT_FOUND, rows
+
+    progress(0.45, "Loading the Amharic answer-generation model (first question only)...")
+    tokenizer, model = get_generator()
+    progress(0.60, "Generating an answer with the Amharic language model...")
+    answer = generate_answer(tokenizer, model, construct_prompt(question, retrieved))
+
+    # The model sometimes answers with a bare label (e.g. a sentiment word) instead of an answer.
+    if answer.strip(" ።.") in LABEL_ONLY or len(answer.split()) < 3:
+        progress(0.85, "Model returned a label instead of an answer; using the best matching passage...")
+        answer = extractive_answer(embedder, question, retrieved)
+    progress.clear()
     return answer, rows
 
 
@@ -391,13 +413,16 @@ with st.sidebar:
     else:
         st.caption("Upload one or more searchable PDF files, then build the index.")
 
+    min_score = st.slider("Minimum similarity to answer", 0.0, 0.8, DEFAULT_MIN_SCORE, 0.05,
+        help="If the best retrieved passage scores below this, the app says the answer was not found instead of guessing.")
+
     st.markdown("### 02 · About the system")
     st.markdown(
         "- **Embeddings:** multilingual MiniLM (loaded on index build)\n"
         "- **Retrieval:** FAISS cosine-similarity search\n"
         "- **Generation:** Llama-3.2-400M-Amharic-Instruct\n"
-        "- **Top retrieved passages:** 5\n"
-        "- **Chunking:** 400 words with approximately 100-word overlap"
+        "- **Top retrieved passages:** 3\n"
+        "- **Chunking:** 200 words with approximately 40-word overlap"
     )
 
 st.markdown("### 03 · Ask a legal question")
@@ -419,7 +444,7 @@ if question and question.strip():
     with st.chat_message("assistant"):
         slot = st.container()
         try:
-            answer, ss.sources = answer_question(question.strip(), ss.store, slot)
+            answer, ss.sources = answer_question(question.strip(), ss.store, slot, min_score)
         except Exception as exc:
             answer, ss.sources = f"መልስ ማመንጨት አልተሳካም፦ {exc}", []
         st.markdown(answer)
