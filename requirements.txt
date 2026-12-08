@@ -1,5 +1,7 @@
 streamlit
-PyMuPDF
+pymupdf
 numpy
 scikit-learn
-llama-cpp-python
+huggingface-hub
+--extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
+llama-cpp-python==0.3.16
