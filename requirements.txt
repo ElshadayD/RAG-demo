@@ -1,11 +1,6 @@
-
 streamlit
-torch
-transformers==5.27.0
-tokenizers>=0.22.0
-sentence-transformers
-faiss-cpu
+pymupdf
 numpy
-PyMuPDF
-accelerate
-safetensors
+scikit-learn
+huggingface-hub
+llama-cpp-python==0.3.16
