@@ -1,4 +1,3 @@
-
 import os
 import re
 import uuid
@@ -12,20 +11,28 @@ import pymupdf
 import torch
 
 from sentence_transformers import SentenceTransformer
-from transformers import AutoTokenizer, AutoModelForCausalLM
+from transformers import AutoTokenizer, AutoModel
+from peft import PeftModel
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-EMBEDDINGS_MODEL = (
-    "sentence-transformers/"
-    "paraphrase-multilingual-MiniLM-L12-v2"
+EMBEDDINGS_MODEL = os.getenv(
+    "EMBEDDINGS_MODEL",
+    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
 )
 
-# Upgraded Amharic generation model
-GENERATION_MODEL = "b1n1yam/qwen-amh-2b"
+# This Amharic model is a PEFT/LoRA adapter, not a complete model.
+# Its adapter_config.json contains a machine-specific base-model path, so
+# load the same base model from its public Hugging Face repository instead.
+GENERATION_ADAPTER = os.getenv(
+    "GENERATION_ADAPTER", "b1n1yam/qwen-amh-2b"
+)
+GENERATION_BASE_MODEL = os.getenv(
+    "GENERATION_BASE_MODEL", "unsloth/Qwen3.5-2B"
+)
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -44,8 +51,8 @@ os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 CHUNK_SIZE = 180
 CHUNK_OVERLAP = 35
 
-TOP_K = 3
-DEFAULT_MIN_SCORE = 0.30
+TOP_K = 5
+DEFAULT_MIN_SCORE = 0.15
 
 MAX_GEN_TOKENS = 256
 MAX_CONTEXT_TOKENS = 3500
@@ -81,37 +88,54 @@ def get_embedder():
     show_spinner="Loading Amharic language model..."
 )
 def get_generator():
+    """Load the public Qwen base model and attach the Amharic LoRA adapter."""
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(
+            GENERATION_BASE_MODEL,
+            trust_remote_code=True,
+        )
 
-    tokenizer = AutoTokenizer.from_pretrained(
-        GENERATION_MODEL,
-        trust_remote_code=True
-    )
+        if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
+            tokenizer.pad_token = tokenizer.eos_token
 
-    dtype = (
-        torch.float16
-        if DEVICE == "cuda"
-        else torch.float32
-    )
+        dtype = torch.float16 if DEVICE == "cuda" else torch.float32
+        load_kwargs = {
+            "torch_dtype": dtype,
+            "low_cpu_mem_usage": True,
+            "trust_remote_code": True,
+        }
 
-    load_kwargs = {
-        "torch_dtype": dtype,
-        "low_cpu_mem_usage": True
-    }
+        if DEVICE == "cuda":
+            load_kwargs["device_map"] = "auto"
 
-    if DEVICE == "cuda":
-        load_kwargs["device_map"] = "auto"
+        # AutoModel is intentional: this Qwen3.5 base uses the
+        # Qwen3_5ForConditionalGeneration architecture.
+        base_model = AutoModel.from_pretrained(
+            GENERATION_BASE_MODEL,
+            **load_kwargs,
+        )
 
-    model = AutoModelForCausalLM.from_pretrained(
-        GENERATION_MODEL,
-        **load_kwargs
-    )
+        # Passing base_model explicitly prevents PEFT from trying to load the
+        # invalid /leonardo_scratch/... path saved in adapter_config.json.
+        model = PeftModel.from_pretrained(
+            base_model,
+            GENERATION_ADAPTER,
+            is_trainable=False,
+        )
 
-    if DEVICE == "cpu":
-        model.to("cpu")
+        if DEVICE == "cpu":
+            model.to("cpu")
 
-    model.eval()
+        model.eval()
+        return tokenizer, model
 
-    return tokenizer, model
+    except Exception as exc:
+        raise RuntimeError(
+            "Model loading failed. Confirm internet access and install the "
+            "requirements.txt dependencies. The app loads base model "
+            f"'{GENERATION_BASE_MODEL}' and adapter '{GENERATION_ADAPTER}'. "
+            f"Original error: {exc}"
+        ) from exc
 
 
 # ============================================================
@@ -993,8 +1017,8 @@ with st.sidebar:
     st.markdown(
         "- **Embeddings:** Multilingual MiniLM\n"
         "- **Retrieval:** FAISS cosine similarity\n"
-        "- **Generation:** Qwen Amharic 2B\n"
-        "- **Top passages:** 3\n"
+        "- **Generation:** Qwen3.5 base + Amharic LoRA adapter\n"
+        "- **Top passages:** 5\n"
         "- **Chunking:** 180 words\n"
         "- **Overlap:** Approximately 35 words"
     )
@@ -1120,7 +1144,10 @@ PDF extraction → Text cleaning → Sentence-aware chunking
 → Multilingual embeddings → FAISS retrieval
 → Amharic answer generation.
 
-**Generation model:**
+**Generation base model:**
+`unsloth/Qwen3.5-2B`
+
+**Amharic LoRA adapter:**
 `b1n1yam/qwen-amh-2b`
 
 **Embedding model:**
