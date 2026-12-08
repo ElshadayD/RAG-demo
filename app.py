@@ -2,7 +2,6 @@
 import re
 import gc
 import hashlib
-from typing import List, Dict, Any
 
 import streamlit as st
 import pymupdf
@@ -83,13 +82,6 @@ st.markdown("""
         font-size: 1.05rem;
     }
 
-    .info-box {
-        background: #f8fafc;
-        padding: 14px;
-        border-radius: 8px;
-        border: 1px solid #e2e8f0;
-    }
-
     .disclaimer {
         color: #64748b;
         font-size: 0.85rem;
@@ -137,45 +129,6 @@ def get_generator():
 
 
 # ============================================================
-# PDF EXTRACTION
-# ============================================================
-
-def extract_pdf_text(uploaded_file):
-
-    extracted_pages = []
-
-    try:
-        pdf = pymupdf.open(
-            stream=uploaded_file.getvalue(),
-            filetype="pdf"
-        )
-
-        for page_number, page in enumerate(pdf, start=1):
-
-            text = page.get_text("text")
-
-            if text and text.strip():
-
-                cleaned = clean_text(text)
-
-                if cleaned:
-                    extracted_pages.append({
-                        "text": cleaned,
-                        "page": page_number,
-                        "source": uploaded_file.name
-                    })
-
-        pdf.close()
-
-    except Exception as e:
-        st.error(
-            f"Could not read {uploaded_file.name}: {str(e)}"
-        )
-
-    return extracted_pages
-
-
-# ============================================================
 # TEXT CLEANING
 # ============================================================
 
@@ -191,6 +144,51 @@ def clean_text(text):
 
 
 # ============================================================
+# PDF EXTRACTION
+# ============================================================
+
+def extract_pdf_text(uploaded_file):
+
+    extracted_pages = []
+
+    try:
+
+        pdf = pymupdf.open(
+            stream=uploaded_file.getvalue(),
+            filetype="pdf"
+        )
+
+        for page_number, page in enumerate(
+            pdf,
+            start=1
+        ):
+
+            text = page.get_text("text")
+
+            if text and text.strip():
+
+                cleaned = clean_text(text)
+
+                if cleaned:
+
+                    extracted_pages.append({
+                        "text": cleaned,
+                        "page": page_number,
+                        "source": uploaded_file.name
+                    })
+
+        pdf.close()
+
+    except Exception as e:
+
+        st.error(
+            f"Could not read {uploaded_file.name}: {str(e)}"
+        )
+
+    return extracted_pages
+
+
+# ============================================================
 # TEXT CHUNKING
 # ============================================================
 
@@ -199,9 +197,6 @@ def split_into_chunks(
     chunk_size=CHUNK_SIZE,
     overlap=CHUNK_OVERLAP
 ):
-
-    # Split on sentence boundaries while preserving
-    # Amharic and English punctuation.
 
     sentences = re.split(
         r"(?<=[።፤፥!?\.])\s+|\n+",
@@ -233,7 +228,6 @@ def split_into_chunks(
 
             chunks.append(" ".join(current_chunk))
 
-            # Keep some words from the previous chunk.
             previous_words = " ".join(
                 current_chunk
             ).split()
@@ -247,6 +241,7 @@ def split_into_chunks(
         current_words += word_count
 
     if current_chunk:
+
         chunks.append(" ".join(current_chunk))
 
     return chunks
@@ -295,6 +290,7 @@ def process_documents(uploaded_files):
 def build_faiss_index(chunks):
 
     if not chunks:
+
         raise ValueError(
             "No readable text was found in the uploaded PDFs."
         )
@@ -329,7 +325,7 @@ def build_faiss_index(chunks):
 
 
 # ============================================================
-# RETRIEVAL
+# DOCUMENT RETRIEVAL
 # ============================================================
 
 def retrieve_documents(
@@ -410,8 +406,7 @@ def build_prompt(question, retrieved_chunks):
 1. መልስህን በአማርኛ ስጥ።
 2. በቀረበው ሰነድ ውስጥ ባለው
    መረጃ ላይ ብቻ ተመስርተህ መልስ።
-3. በሰነዱ ውስጥ የሌለ መረጃ
-   አትፍጠር።
+3. በሰነዱ ውስጥ የሌለ መረጃ አትፍጠር።
 4. መልሱ በሰነዱ ውስጥ ካልተገኘ፣
    ይህን በግልጽ አሳውቅ።
 5. መልስህ ግልጽ፣ ተደራጅቶ
@@ -419,9 +414,9 @@ def build_prompt(question, retrieved_chunks):
    የተያያዘ መሆን አለበት።
 6. ተገቢ ሲሆን የሕግ አንቀጽ
    ወይም የሰነድ ገጽ ጥቀስ።
-7. እርግጠኛ ካልሆንክ
-   ግምት ከመስጠት ይልቅ
-   የመረጃ እጥረቱን ግለጽ።
+7. እርግጠኛ ካልሆንክ ግምት
+   ከመስጠት ይልቅ የመረጃ
+   እጥረቱን ግለጽ።
 """
 
     user_prompt = f"""
@@ -440,7 +435,7 @@ def build_prompt(question, retrieved_chunks):
 
 
 # ============================================================
-# ANSWER GENERATION
+# ANSWER GENERATION - CORRECTED
 # ============================================================
 
 def generate_answer(question, retrieved_chunks):
@@ -463,7 +458,6 @@ def generate_answer(question, retrieved_chunks):
         }
     ]
 
-    # Use the model's own chat template.
     inputs = tokenizer.apply_chat_template(
         messages,
         add_generation_prompt=True,
@@ -472,22 +466,27 @@ def generate_answer(question, retrieved_chunks):
         return_tensors="pt"
     )
 
-    # Keep the input within the model's context budget.
     input_ids = inputs["input_ids"]
 
+    # Truncate input if it exceeds the context budget.
     if input_ids.shape[1] > MAX_INPUT_TOKENS:
 
         input_ids = input_ids[:, -MAX_INPUT_TOKENS:]
 
+        # Create attention mask from input IDs.
         inputs = {
-            "input_ids": input_ids
+            "input_ids": input_ids,
+            "attention_mask": torch.ones_like(input_ids)
         }
 
-        if tokenizer.attention_mask is not None:
-            inputs["attention_mask"] = torch.ones_like(
-                input_ids
-            )
+    # Ensure attention mask exists even without truncation.
+    if "attention_mask" not in inputs:
 
+        inputs["attention_mask"] = torch.ones_like(
+            inputs["input_ids"]
+        )
+
+    # Move all model inputs to CPU.
     inputs = {
         key: value.to(DEVICE)
         for key, value in inputs.items()
