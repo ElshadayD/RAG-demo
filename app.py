@@ -1,527 +1,458 @@
-import os
+
 import re
-import uuid
-import tempfile
-from typing import Any, Dict, List
+import gc
+import hashlib
+from typing import List, Dict, Any
 
 import streamlit as st
+import pymupdf
 import faiss
 import numpy as np
-import pymupdf
 import torch
 
 from sentence_transformers import SentenceTransformer
-from transformers import AutoTokenizer, AutoModel
-from peft import PeftModel
+from transformers import AutoTokenizer, AutoModelForCausalLM
 
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 
-EMBEDDINGS_MODEL = os.getenv(
-    "EMBEDDINGS_MODEL",
-    "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+st.set_page_config(
+    page_title="Amharic Legal RAG Assistant",
+    page_icon="⚖️",
+    layout="wide"
 )
 
-# This Amharic model is a PEFT/LoRA adapter, not a complete model.
-# Its adapter_config.json contains a machine-specific base-model path, so
-# load the same base model from its public Hugging Face repository instead.
-GENERATION_ADAPTER = os.getenv(
-    "GENERATION_ADAPTER", "b1n1yam/qwen-amh-2b"
-)
-GENERATION_BASE_MODEL = os.getenv(
-    "GENERATION_BASE_MODEL", "unsloth/Qwen3.5-2B"
+EMBEDDING_MODEL = (
+    "sentence-transformers/"
+    "paraphrase-multilingual-MiniLM-L12-v2"
 )
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-
-CPU_THREADS = max(1, min(4, os.cpu_count() or 1))
-
-if DEVICE == "cpu":
-    try:
-        torch.set_num_threads(
-            int(os.environ.get("OMP_NUM_THREADS", CPU_THREADS))
-        )
-    except RuntimeError:
-        pass
-
-os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+GENERATION_MODEL = (
+    "rasyosef/Llama-3.2-180M-Amharic-Instruct"
+)
 
 CHUNK_SIZE = 180
 CHUNK_OVERLAP = 35
 
-TOP_K = 5
-DEFAULT_MIN_SCORE = 0.15
+TOP_K = 3
+MIN_SIMILARITY = 0.25
 
-MAX_GEN_TOKENS = 256
-MAX_CONTEXT_TOKENS = 3500
+MAX_INPUT_TOKENS = 1024
+MAX_NEW_TOKENS = 160
 
-NOT_FOUND = (
-    "በተጫኑት ሰነዶች ውስጥ "
-    "ለዚህ ጥያቄ ተዛማጅ መረጃ አልተገኘም።"
-)
+DEVICE = "cpu"
 
-st.set_page_config(
-    page_title="Amharic Legal Knowledge Assistant",
-    page_icon="⚖️",
-    layout="wide",
-)
+
+# ============================================================
+# PAGE STYLING
+# ============================================================
+
+st.markdown("""
+<style>
+    .main {
+        background-color: #fafafa;
+    }
+
+    .block-container {
+        max-width: 1100px;
+        padding-top: 2rem;
+        padding-bottom: 3rem;
+    }
+
+    .main-title {
+        font-size: 2.1rem;
+        font-weight: 700;
+        color: #172554;
+        margin-bottom: 0.2rem;
+    }
+
+    .subtitle {
+        color: #64748b;
+        font-size: 1rem;
+        margin-bottom: 1.5rem;
+    }
+
+    .answer-box {
+        background: #f0f7ff;
+        border-left: 4px solid #2563eb;
+        padding: 18px;
+        border-radius: 8px;
+        line-height: 1.9;
+        font-size: 1.05rem;
+    }
+
+    .info-box {
+        background: #f8fafc;
+        padding: 14px;
+        border-radius: 8px;
+        border: 1px solid #e2e8f0;
+    }
+
+    .disclaimer {
+        color: #64748b;
+        font-size: 0.85rem;
+        margin-top: 2rem;
+    }
+</style>
+""", unsafe_allow_html=True)
 
 
 # ============================================================
 # MODEL LOADING
 # ============================================================
 
-@st.cache_resource(
-    show_spinner="Loading multilingual embedding model..."
-)
-def get_embedder():
+@st.cache_resource(show_spinner="Loading embedding model...")
+def get_embedding_model():
 
-    return SentenceTransformer(
-        EMBEDDINGS_MODEL,
+    model = SentenceTransformer(
+        EMBEDDING_MODEL,
         device=DEVICE
     )
 
+    return model
 
-@st.cache_resource(
-    show_spinner="Loading Amharic language model..."
-)
+
+@st.cache_resource(show_spinner="Loading Amharic language model...")
 def get_generator():
-    """Load the public Qwen base model and attach the Amharic LoRA adapter."""
-    try:
-        tokenizer = AutoTokenizer.from_pretrained(
-            GENERATION_BASE_MODEL,
-            trust_remote_code=True,
-        )
 
-        if tokenizer.pad_token_id is None and tokenizer.eos_token_id is not None:
-            tokenizer.pad_token = tokenizer.eos_token
+    tokenizer = AutoTokenizer.from_pretrained(
+        GENERATION_MODEL
+    )
 
-        dtype = torch.float16 if DEVICE == "cuda" else torch.float32
-        load_kwargs = {
-            "torch_dtype": dtype,
-            "low_cpu_mem_usage": True,
-            "trust_remote_code": True,
-        }
+    model = AutoModelForCausalLM.from_pretrained(
+        GENERATION_MODEL,
+        dtype=torch.float32,
+        low_cpu_mem_usage=True
+    )
 
-        if DEVICE == "cuda":
-            load_kwargs["device_map"] = "auto"
+    model.to(DEVICE)
+    model.eval()
 
-        # AutoModel is intentional: this Qwen3.5 base uses the
-        # Qwen3_5ForConditionalGeneration architecture.
-        base_model = AutoModel.from_pretrained(
-            GENERATION_BASE_MODEL,
-            **load_kwargs,
-        )
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
 
-        # Passing base_model explicitly prevents PEFT from trying to load the
-        # invalid /leonardo_scratch/... path saved in adapter_config.json.
-        model = PeftModel.from_pretrained(
-            base_model,
-            GENERATION_ADAPTER,
-            is_trainable=False,
-        )
-
-        if DEVICE == "cpu":
-            model.to("cpu")
-
-        model.eval()
-        return tokenizer, model
-
-    except Exception as exc:
-        raise RuntimeError(
-            "Model loading failed. Confirm internet access and install the "
-            "requirements.txt dependencies. The app loads base model "
-            f"'{GENERATION_BASE_MODEL}' and adapter '{GENERATION_ADAPTER}'. "
-            f"Original error: {exc}"
-        ) from exc
+    return tokenizer, model
 
 
 # ============================================================
 # PDF EXTRACTION
 # ============================================================
 
-def clean_text(text: str) -> str:
+def extract_pdf_text(uploaded_file):
 
-    text = text.replace("\r\n", "\n")
-    text = text.replace("\r", "\n")
+    extracted_pages = []
 
-    text = re.sub(
-        r"[\x00-\x08\x0B\x0C\x0E-\x1F]",
-        " ",
+    try:
+        pdf = pymupdf.open(
+            stream=uploaded_file.getvalue(),
+            filetype="pdf"
+        )
+
+        for page_number, page in enumerate(pdf, start=1):
+
+            text = page.get_text("text")
+
+            if text and text.strip():
+
+                cleaned = clean_text(text)
+
+                if cleaned:
+                    extracted_pages.append({
+                        "text": cleaned,
+                        "page": page_number,
+                        "source": uploaded_file.name
+                    })
+
+        pdf.close()
+
+    except Exception as e:
+        st.error(
+            f"Could not read {uploaded_file.name}: {str(e)}"
+        )
+
+    return extracted_pages
+
+
+# ============================================================
+# TEXT CLEANING
+# ============================================================
+
+def clean_text(text):
+
+    text = text.replace("\x00", " ")
+    text = text.replace("\ufeff", " ")
+
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+
+    return text.strip()
+
+
+# ============================================================
+# TEXT CHUNKING
+# ============================================================
+
+def split_into_chunks(
+    text,
+    chunk_size=CHUNK_SIZE,
+    overlap=CHUNK_OVERLAP
+):
+
+    # Split on sentence boundaries while preserving
+    # Amharic and English punctuation.
+
+    sentences = re.split(
+        r"(?<=[።፤፥!?\.])\s+|\n+",
         text
     )
 
-    return re.sub(r"\s+", " ", text).strip()
-
-
-def extract_text_from_pdf(pdf_path: str):
-
-    pages = []
-
-    with pymupdf.open(pdf_path) as document:
-
-        for page_number, page in enumerate(
-            document,
-            start=1
-        ):
-
-            text = clean_text(
-                page.get_text("text")
-            )
-
-            if text:
-
-                pages.append({
-                    "page": page_number,
-                    "text": text,
-                    "source_file": os.path.basename(
-                        pdf_path
-                    )
-                })
-
-    return pages
-
-
-# ============================================================
-# SENTENCE SPLITTING AND CHUNKING
-# ============================================================
-
-def sentence_split_amharic(text: str):
-
-    return [
-        part.strip()
-        for part in re.split(
-            r"(?<=[።፤!?])\s+|\n+",
-            text
-        )
-        if part.strip()
+    sentences = [
+        sentence.strip()
+        for sentence in sentences
+        if sentence.strip()
     ]
 
-
-def chunk_text(pages):
-
     chunks = []
+    current_chunk = []
+    current_words = 0
 
-    for page in pages:
+    for sentence in sentences:
 
-        sentences = sentence_split_amharic(
-            page["text"]
-        )
+        words = sentence.split()
+        word_count = len(words)
 
-        start = 0
+        if not words:
+            continue
 
-        while start < len(sentences):
+        if (
+            current_words + word_count > chunk_size
+            and current_chunk
+        ):
 
-            selected = []
-            word_count = 0
-            end = start
+            chunks.append(" ".join(current_chunk))
 
-            while end < len(sentences):
+            # Keep some words from the previous chunk.
+            previous_words = " ".join(
+                current_chunk
+            ).split()
 
-                sentence_words = len(
-                    sentences[end].split()
-                )
+            overlap_words = previous_words[-overlap:]
 
-                if (
-                    selected
-                    and word_count + sentence_words
-                    > CHUNK_SIZE
-                ):
-                    break
+            current_chunk = overlap_words
+            current_words = len(overlap_words)
 
-                selected.append(sentences[end])
+        current_chunk.append(sentence)
+        current_words += word_count
 
-                word_count += sentence_words
-                end += 1
-
-                if word_count >= CHUNK_SIZE:
-                    break
-
-            if selected:
-
-                chunks.append({
-                    "id": str(uuid.uuid4()),
-                    "text": " ".join(selected),
-                    "source": page["source_file"],
-                    "page": page["page"]
-                })
-
-            if end >= len(sentences):
-                break
-
-            next_start = end
-            overlap_words = 0
-
-            while (
-                next_start > start
-                and overlap_words < CHUNK_OVERLAP
-            ):
-
-                next_start -= 1
-
-                overlap_words += len(
-                    sentences[next_start].split()
-                )
-
-            start = max(
-                start + 1,
-                next_start
-            )
+    if current_chunk:
+        chunks.append(" ".join(current_chunk))
 
     return chunks
 
 
 # ============================================================
-# EMBEDDINGS
+# DOCUMENT PROCESSING
 # ============================================================
 
-def embed_texts(
-    embedder,
-    texts,
-    progress=None,
-    progress_start=0.0,
-    progress_end=1.0,
-    description="Generating embeddings"
-):
+def process_documents(uploaded_files):
 
-    if not texts:
-        raise ValueError("No text to encode.")
+    all_chunks = []
 
-    batch_size = 64 if DEVICE == "cuda" else 16
+    for uploaded_file in uploaded_files:
 
-    batches = []
+        pages = extract_pdf_text(uploaded_file)
 
-    total_batches = (
-        len(texts) + batch_size - 1
-    ) // batch_size
+        for page_data in pages:
 
-    for batch_number, start in enumerate(
-        range(0, len(texts), batch_size),
-        start=1
-    ):
-
-        batch = texts[
-            start:start + batch_size
-        ]
-
-        encoded = embedder.encode(
-            batch,
-            batch_size=batch_size,
-            show_progress_bar=False,
-            convert_to_numpy=True,
-            normalize_embeddings=True
-        )
-
-        batches.append(
-            np.asarray(
-                encoded,
-                dtype=np.float32
-            )
-        )
-
-        if progress is not None:
-
-            fraction = (
-                batch_number / total_batches
+            page_chunks = split_into_chunks(
+                page_data["text"]
             )
 
-            current = (
-                progress_start
-                + (
-                    progress_end - progress_start
-                ) * fraction
-            )
+            for chunk_number, chunk in enumerate(
+                page_chunks,
+                start=1
+            ):
 
-            progress(
-                current,
-                f"{description}: "
-                f"{batch_number}/{total_batches}"
-            )
+                if len(chunk.split()) < 5:
+                    continue
 
-    return np.ascontiguousarray(
-        np.concatenate(batches, axis=0),
-        dtype=np.float32
-    )
+                all_chunks.append({
+                    "text": chunk,
+                    "source": page_data["source"],
+                    "page": page_data["page"],
+                    "chunk": chunk_number
+                })
+
+    return all_chunks
 
 
 # ============================================================
-# FAISS INDEX
+# FAISS INDEX CREATION
 # ============================================================
 
-def build_faiss_store(
-    embedder,
-    chunks,
-    progress=None
-):
+def build_faiss_index(chunks):
 
     if not chunks:
-
         raise ValueError(
-            "No readable text found in uploaded PDFs."
+            "No readable text was found in the uploaded PDFs."
         )
+
+    embedding_model = get_embedding_model()
 
     texts = [
         chunk["text"]
         for chunk in chunks
     ]
 
-    vectors = embed_texts(
-        embedder,
+    embeddings = embedding_model.encode(
         texts,
-        progress=progress,
-        progress_start=0.52,
-        progress_end=0.94,
-        description="Creating document embeddings"
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+        show_progress_bar=False,
+        batch_size=16
     )
 
-    if progress is not None:
-
-        progress(
-            0.96,
-            "Creating FAISS similarity index..."
-        )
-
-    index = faiss.IndexFlatIP(
-        vectors.shape[1]
+    embeddings = np.asarray(
+        embeddings,
+        dtype=np.float32
     )
 
-    index.add(vectors)
+    dimension = embeddings.shape[1]
 
-    return {
-        "index": index,
-        "metadata": chunks,
-        "count": len(chunks)
-    }
+    index = faiss.IndexFlatIP(dimension)
+
+    index.add(embeddings)
+
+    return index, chunks
+
+
+# ============================================================
+# RETRIEVAL
+# ============================================================
+
+def retrieve_documents(
+    question,
+    index,
+    chunks,
+    top_k=TOP_K
+):
+
+    embedding_model = get_embedding_model()
+
+    query_embedding = embedding_model.encode(
+        [question],
+        convert_to_numpy=True,
+        normalize_embeddings=True
+    )
+
+    query_embedding = np.asarray(
+        query_embedding,
+        dtype=np.float32
+    )
+
+    scores, indices = index.search(
+        query_embedding,
+        min(top_k, len(chunks))
+    )
+
+    results = []
+
+    for score, idx in zip(
+        scores[0],
+        indices[0]
+    ):
+
+        if idx < 0:
+            continue
+
+        results.append({
+            **chunks[int(idx)],
+            "similarity": float(score)
+        })
+
+    return results
 
 
 # ============================================================
 # PROMPT CONSTRUCTION
 # ============================================================
 
-def construct_messages(
-    query,
-    retrieved,
-    tokenizer
-):
-
-    system_prompt = """
-እርስዎ በአማርኛ የሚመልሱ
-የሕግ ሰነዶች ጥያቄና መልስ ረዳት ነዎት።
-
-የሚከተሉትን መመሪያዎች ይከተሉ፦
-
-1. በተሰጠው የሰነድ ይዘት ላይ ብቻ
-   በመመርኮዝ ይመልሱ።
-
-2. ከሰነዱ ውጭ ያለ መረጃ አትፍጠሩ።
-
-3. በግልጽ፣ በትክክለኛና
-   በተፈጥሯዊ አማርኛ ይጻፉ።
-
-4. ጥያቄውን በቀጥታ ይመልሱ።
-   ከጥያቄው ጋር ያልተያያዘ
-   ማብራሪያ አይጨምሩ።
-
-5. መረጃው በሰነዱ ውስጥ ከሌለ
-   እንዳልተገኘ ይግለጹ።
-
-6. ከተቻለ የሕጉን አንቀጽ
-   ወይም የሰነዱን ገጽ ይጥቀሱ።
-
-7. ሙሉ እና ትርጉም ያላቸው
-   ዓረፍተ ነገሮችን ብቻ ይጠቀሙ።
-"""
+def build_prompt(question, retrieved_chunks):
 
     context_parts = []
 
-    # Reserve tokens for the system prompt,
-    # question and generated answer.
-    question_tokens = len(
-        tokenizer.encode(
-            query,
-            add_special_tokens=False
-        )
-    )
-
-    system_tokens = len(
-        tokenizer.encode(
-            system_prompt,
-            add_special_tokens=False
-        )
-    )
-
-    available_tokens = max(
-        256,
-        MAX_CONTEXT_TOKENS
-        - question_tokens
-        - system_tokens
-        - MAX_GEN_TOKENS
-        - 150
-    )
-
-    used_tokens = 0
-
-    for i, result in enumerate(
-        retrieved,
+    for i, item in enumerate(
+        retrieved_chunks,
         start=1
     ):
 
-        meta = result["meta"]
+        context_parts.append(
+            f"""
+[ምንጭ {i}]
+የፋይል ስም: {item['source']}
+ገጽ: {item['page']}
 
-        passage = (
-            f"ምንጭ {i}\n"
-            f"ፋይል: {meta['source']}\n"
-            f"ገጽ: {meta['page']}\n"
-            f"ይዘት:\n{meta['text']}"
+ይዘት:
+{item['text']}
+"""
         )
-
-        passage_tokens = tokenizer.encode(
-            passage,
-            add_special_tokens=False
-        )
-
-        remaining = (
-            available_tokens - used_tokens
-        )
-
-        if remaining <= 0:
-            break
-
-        if len(passage_tokens) > remaining:
-
-            passage_tokens = passage_tokens[
-                :remaining
-            ]
-
-            passage = tokenizer.decode(
-                passage_tokens,
-                skip_special_tokens=True
-            )
-
-        context_parts.append(passage)
-
-        used_tokens += len(passage_tokens)
 
     context = "\n\n".join(context_parts)
 
+    system_prompt = """
+አንተ በኢትዮጵያ የሕግ ሰነዶች ላይ
+የሚመሰረት የሕግ መረጃ ረዳት ነህ።
+
+የሚከተሉትን መመሪያዎች ተከተል፦
+
+1. መልስህን በአማርኛ ስጥ።
+2. በቀረበው ሰነድ ውስጥ ባለው
+   መረጃ ላይ ብቻ ተመስርተህ መልስ።
+3. በሰነዱ ውስጥ የሌለ መረጃ
+   አትፍጠር።
+4. መልሱ በሰነዱ ውስጥ ካልተገኘ፣
+   ይህን በግልጽ አሳውቅ።
+5. መልስህ ግልጽ፣ ተደራጅቶ
+   እና በቀጥታ ከጥያቄው ጋር
+   የተያያዘ መሆን አለበት።
+6. ተገቢ ሲሆን የሕግ አንቀጽ
+   ወይም የሰነድ ገጽ ጥቀስ።
+7. እርግጠኛ ካልሆንክ
+   ግምት ከመስጠት ይልቅ
+   የመረጃ እጥረቱን ግለጽ።
+"""
+
     user_prompt = f"""
-የሰነድ ይዘት፦
+የተጠቃሚ ጥያቄ:
+{question}
+
+ከተጫኑ የሕግ ሰነዶች የተገኘ መረጃ:
 
 {context}
 
-የተጠየቀው ጥያቄ፦
-
-{query}
-
-ከላይ ባለው የሰነድ ይዘት ብቻ
-በመመርኮዝ መልስዎን በአማርኛ ይጻፉ።
-
-መልስ፦
+ከላይ በቀረበው መረጃ ብቻ
+በመመርኮዝ ጥያቄውን መልስ።
 """
 
-    return [
+    return system_prompt, user_prompt
+
+
+# ============================================================
+# ANSWER GENERATION
+# ============================================================
+
+def generate_answer(question, retrieved_chunks):
+
+    tokenizer, model = get_generator()
+
+    system_prompt, user_prompt = build_prompt(
+        question,
+        retrieved_chunks
+    )
+
+    messages = [
         {
             "role": "system",
             "content": system_prompt
@@ -532,643 +463,370 @@ def construct_messages(
         }
     ]
 
-
-# ============================================================
-# ANSWER GENERATION
-# ============================================================
-
-def generate_answer(
-    tokenizer,
-    generator_model,
-    messages
-):
-
-    try:
-
-        if tokenizer.chat_template:
-
-            model_inputs = tokenizer.apply_chat_template(
-                messages,
-                tokenize=True,
-                add_generation_prompt=True,
-                return_dict=True,
-                return_tensors="pt"
-            )
-
-        else:
-
-            plain_prompt = (
-                messages[0]["content"]
-                + "\n\n"
-                + messages[1]["content"]
-            )
-
-            model_inputs = tokenizer(
-                plain_prompt,
-                return_tensors="pt"
-            )
-
-    except Exception as exc:
-
-        raise RuntimeError(
-            f"Prompt formatting failed: {exc}"
-        )
-
-    model_device = next(
-        generator_model.parameters()
-    ).device
-
-    model_inputs = {
-        key: value.to(model_device)
-        for key, value in model_inputs.items()
-    }
-
-    input_length = (
-        model_inputs["input_ids"].shape[1]
+    # Use the model's own chat template.
+    inputs = tokenizer.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt"
     )
+
+    # Keep the input within the model's context budget.
+    input_ids = inputs["input_ids"]
+
+    if input_ids.shape[1] > MAX_INPUT_TOKENS:
+
+        input_ids = input_ids[:, -MAX_INPUT_TOKENS:]
+
+        inputs = {
+            "input_ids": input_ids
+        }
+
+        if tokenizer.attention_mask is not None:
+            inputs["attention_mask"] = torch.ones_like(
+                input_ids
+            )
+
+    inputs = {
+        key: value.to(DEVICE)
+        for key, value in inputs.items()
+    }
 
     with torch.inference_mode():
 
-        output_ids = generator_model.generate(
-            **model_inputs,
-            max_new_tokens=MAX_GEN_TOKENS,
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens=MAX_NEW_TOKENS,
             do_sample=False,
-            repetition_penalty=1.10,
+            repetition_penalty=1.1,
             no_repeat_ngram_size=3,
-            use_cache=True,
-            pad_token_id=(
-                tokenizer.pad_token_id
-                if tokenizer.pad_token_id is not None
-                else tokenizer.eos_token_id
-            ),
+            pad_token_id=tokenizer.pad_token_id,
             eos_token_id=tokenizer.eos_token_id
         )
 
+    input_length = inputs["input_ids"].shape[1]
+
+    generated_tokens = outputs[
+        0,
+        input_length:
+    ]
+
     answer = tokenizer.decode(
-        output_ids[0][input_length:],
+        generated_tokens,
         skip_special_tokens=True
-    ).strip()
-
-    if not answer:
-
-        return (
-            "ይቅርታ፣ ትክክለኛ መልስ "
-            "ማመንጨት አልተቻለም።"
-        )
-
-    return answer
-
-
-# ============================================================
-# STREAMLIT PROGRESS
-# ============================================================
-
-class Progress:
-
-    def __init__(self, container):
-
-        self.bar = container.progress(0.0)
-        self.text = container.empty()
-
-    def __call__(self, fraction, desc=""):
-
-        self.bar.progress(
-            min(max(float(fraction), 0.0), 1.0)
-        )
-
-        self.text.caption(desc)
-
-    def clear(self):
-
-        self.bar.empty()
-        self.text.empty()
-
-
-# ============================================================
-# INDEX BUILDING
-# ============================================================
-
-def build_index(
-    uploaded_files,
-    container
-):
-
-    progress = Progress(container)
-
-    progress(
-        0.02,
-        "Preparing multilingual embedding model..."
     )
 
-    embedder = get_embedder()
-
-    all_pages = []
-
-    total = len(uploaded_files)
-
-    with tempfile.TemporaryDirectory() as tmp:
-
-        for i, up in enumerate(uploaded_files):
-
-            path = os.path.join(
-                tmp,
-                os.path.basename(up.name)
-            )
-
-            with open(path, "wb") as f:
-
-                f.write(up.getbuffer())
-
-            progress(
-                0.05 + 0.30 * (i / total),
-                f"Extracting PDF {i + 1}/{total}"
-            )
-
-            extracted = extract_text_from_pdf(path)
-
-            all_pages.extend(extracted)
-
-    if not all_pages:
-
-        raise ValueError(
-            "No selectable PDF text found. "
-            "Scanned PDFs require OCR."
-        )
-
-    progress(
-        0.40,
-        "Cleaning and splitting document text..."
-    )
-
-    chunks = chunk_text(all_pages)
-
-    if not chunks:
-
-        raise ValueError(
-            "No readable text chunks were created."
-        )
-
-    progress(
-        0.50,
-        f"Prepared {len(chunks)} chunks."
-    )
-
-    store = build_faiss_store(
-        embedder,
-        chunks,
-        progress=progress
-    )
-
-    store["summary"] = (
-        f"{total} PDF(s) · "
-        f"{len(all_pages)} pages · "
-        f"{len(chunks)} chunks\n\n"
-        f"Files: "
-        f"{', '.join(up.name for up in uploaded_files)}"
-    )
-
-    progress.clear()
-
-    return store
-
-
-# ============================================================
-# QUESTION ANSWERING
-# ============================================================
-
-def answer_question(
-    question,
-    store,
-    container,
-    min_score=DEFAULT_MIN_SCORE
-):
-
-    progress = Progress(container)
-
-    embedder = get_embedder()
-
-    progress(
-        0.10,
-        "Encoding your question..."
-    )
-
-    query_vector = embed_texts(
-        embedder,
-        [question]
-    )
-
-    progress(
-        0.30,
-        "Searching document index..."
-    )
-
-    k = min(
-        TOP_K,
-        store["index"].ntotal
-    )
-
-    scores, indices = store["index"].search(
-        query_vector,
-        k
-    )
-
-    retrieved = [
-        {
-            "meta": store["metadata"][idx],
-            "score": float(score)
-        }
-        for score, idx in zip(
-            scores[0].tolist(),
-            indices[0].tolist()
-        )
-        if idx >= 0
-    ]
-
-    rows = [
-        {
-            "#": i,
-            "Source file": r["meta"]["source"],
-            "Page": r["meta"]["page"],
-            "Similarity": round(r["score"], 4),
-            "Retrieved text": r["meta"]["text"][:700]
-        }
-        for i, r in enumerate(
-            retrieved,
-            start=1
-        )
-    ]
-
-    if (
-        not retrieved
-        or retrieved[0]["score"] < min_score
-    ):
-
-        progress.clear()
-
-        return NOT_FOUND, rows
-
-    progress(
-        0.45,
-        "Loading Amharic generation model..."
-    )
-
-    tokenizer, model = get_generator()
-
-    progress(
-        0.65,
-        "Preparing retrieved context..."
-    )
-
-    messages = construct_messages(
-        question,
-        retrieved,
-        tokenizer
-    )
-
-    progress(
-        0.80,
-        "Generating Amharic answer..."
-    )
-
-    answer = generate_answer(
-        tokenizer,
-        model,
-        messages
-    )
-
-    progress.clear()
-
-    return answer, rows
-
-
-# ============================================================
-# STYLING
-# ============================================================
-
-st.markdown("""
-<style>
-
-.block-container {
-    max-width: 1250px;
-    padding-top: 2rem;
-}
-
-#main-header {
-    text-align: center;
-    padding: 34px 20px 26px;
-    border-radius: 18px;
-    background: linear-gradient(
-        135deg, #102b46, #176b87
-    );
-    color: white;
-    margin-bottom: 22px;
-}
-
-#main-header h1 {
-    font-size: 32px;
-    font-weight: 750;
-    margin: 0 0 10px;
-    color: white;
-}
-
-#main-header p {
-    color: #e0f2fe;
-    font-size: 15px;
-    margin: 4px 0;
-}
-
-div.stButton > button[kind="primary"] {
-    background: linear-gradient(
-        90deg, #087e8b, #145da0
-    );
-    border: none;
-    color: white;
-    font-weight: 700;
-    min-height: 46px;
-    border-radius: 10px;
-}
-
-#disclaimer {
-    text-align: center;
-    font-size: 12px;
-    color: #8995a3;
-    padding: 20px;
-}
-
-footer {
-    visibility: hidden;
-}
-
-</style>
-
-<div id="main-header">
-
-<h1>Amharic Legal Knowledge Assistant</h1>
-
-<p>
-Retrieval-Augmented Generation for Amharic legal documents
-</p>
-
-<p>
-<b>Research Demonstration</b>
-&nbsp;|&nbsp; FAISS
-&nbsp;|&nbsp; Sentence Transformers
-&nbsp;|&nbsp; Qwen Amharic 2B
-</p>
-
-</div>
-""", unsafe_allow_html=True)
+    return answer.strip()
 
 
 # ============================================================
 # SESSION STATE
 # ============================================================
 
-ss = st.session_state
+if "faiss_index" not in st.session_state:
+    st.session_state.faiss_index = None
 
-ss.setdefault("store", None)
-ss.setdefault("messages", [])
-ss.setdefault("sources", [])
+if "chunks" not in st.session_state:
+    st.session_state.chunks = []
+
+if "processed_hash" not in st.session_state:
+    st.session_state.processed_hash = None
+
+if "chat_history" not in st.session_state:
+    st.session_state.chat_history = []
 
 
 # ============================================================
-# APPLICATION INFORMATION
+# APPLICATION HEADER
 # ============================================================
 
-st.info(
-    "⚡ Models load only when needed. "
-    "The embedding model loads during indexing, "
-    "and the Amharic generation model loads "
-    "when you ask your first question."
+st.markdown(
+    '<div class="main-title">⚖️ የአማርኛ የሕግ ረዳት</div>',
+    unsafe_allow_html=True
 )
 
+st.markdown(
+    '<div class="subtitle">'
+    'Ask questions about your uploaded Ethiopian legal documents.'
+    '</div>',
+    unsafe_allow_html=True
+)
+
+st.divider()
+
 
 # ============================================================
-# SIDEBAR
+# SIDEBAR: DOCUMENT UPLOAD
 # ============================================================
 
 with st.sidebar:
 
-    st.markdown("### 01 · Upload legal documents")
+    st.header("📄 Legal Documents")
 
-    pdfs = st.file_uploader(
-        "Legal PDF documents",
+    uploaded_files = st.file_uploader(
+        "Upload your legal PDF documents",
         type=["pdf"],
         accept_multiple_files=True
     )
 
-    build_slot = st.container()
+    process_button = st.button(
+        "Process Documents",
+        width="stretch",
+        disabled=not uploaded_files
+    )
 
-    if st.button(
-        "Build Document Index",
-        type="primary",
-        use_container_width=True
-    ):
+    if uploaded_files:
 
-        if not pdfs:
+        st.caption(
+            f"{len(uploaded_files)} PDF file(s) selected."
+        )
 
-            st.error(
-                "እባክዎ ቢያንስ አንድ PDF ፋይል ይጫኑ።"
+    if process_button:
+
+        file_hash = hashlib.sha256(
+            b"".join(
+                file.getvalue()
+                for file in uploaded_files
             )
+        ).hexdigest()
+
+        with st.spinner(
+            "Extracting text and building the search index..."
+        ):
+
+            try:
+
+                chunks = process_documents(
+                    uploaded_files
+                )
+
+                index, chunks = build_faiss_index(
+                    chunks
+                )
+
+                st.session_state.faiss_index = index
+                st.session_state.chunks = chunks
+                st.session_state.processed_hash = file_hash
+                st.session_state.chat_history = []
+
+                st.success(
+                    f"Successfully indexed {len(chunks)} text chunks."
+                )
+
+            except Exception as e:
+
+                st.error(
+                    f"Document processing failed: {str(e)}"
+                )
+
+    st.divider()
+
+    if st.session_state.faiss_index is not None:
+
+        st.success("Documents are ready.")
+
+        st.metric(
+            "Indexed text chunks",
+            len(st.session_state.chunks)
+        )
+
+        if st.button(
+            "Clear Documents",
+            width="stretch"
+        ):
+
+            st.session_state.faiss_index = None
+            st.session_state.chunks = []
+            st.session_state.processed_hash = None
+            st.session_state.chat_history = []
+
+            gc.collect()
+            st.rerun()
+
+
+# ============================================================
+# MAIN QUESTION-ANSWERING INTERFACE
+# ============================================================
+
+st.subheader("03 · Ask a legal question")
+
+if st.session_state.faiss_index is None:
+
+    st.info(
+        "Upload your legal PDF documents using the sidebar "
+        "and click Process Documents before asking questions."
+    )
+
+else:
+
+    question = st.text_area(
+        "Your question",
+        placeholder="ለምሳሌ፦ የመደመር ታላቁ ስትራቴጂ ምንድን ነው?",
+        height=100
+    )
+
+    ask_button = st.button(
+        "Get Answer",
+        type="primary",
+        width="stretch"
+    )
+
+    if ask_button:
+
+        if not question.strip():
+
+            st.warning("Please enter a question.")
 
         else:
 
             try:
 
-                ss.store = build_index(
-                    pdfs,
-                    build_slot
-                )
+                with st.spinner(
+                    "Searching the legal documents..."
+                ):
 
-                ss.messages = []
-                ss.sources = []
+                    retrieved = retrieve_documents(
+                        question,
+                        st.session_state.faiss_index,
+                        st.session_state.chunks
+                    )
 
-            except Exception as exc:
+                if (
+                    not retrieved
+                    or retrieved[0]["similarity"] < MIN_SIMILARITY
+                ):
 
-                ss.store = None
+                    st.warning(
+                        "በተጫኑት ሰነዶች ውስጥ "
+                        "ለዚህ ጥያቄ በቂ ተዛማጅ መረጃ "
+                        "አልተገኘም።"
+                    )
+
+                else:
+
+                    with st.spinner(
+                        "Generating an Amharic answer..."
+                    ):
+
+                        answer = generate_answer(
+                            question,
+                            retrieved
+                        )
+
+                    if not answer:
+
+                        st.warning(
+                            "The model returned an empty answer. "
+                            "Please try a shorter question."
+                        )
+
+                    else:
+
+                        st.markdown("### መልስ")
+
+                        st.markdown(
+                            f'<div class="answer-box">'
+                            f'{answer}'
+                            f'</div>',
+                            unsafe_allow_html=True
+                        )
+
+                        st.session_state.chat_history.append({
+                            "question": question,
+                            "answer": answer
+                        })
+
+                        st.markdown("### 📚 Sources")
+
+                        source_rows = []
+
+                        for item in retrieved:
+
+                            source_rows.append({
+                                "Document": item["source"],
+                                "Page": item["page"],
+                                "Similarity": round(
+                                    item["similarity"], 3
+                                )
+                            })
+
+                        st.dataframe(
+                            source_rows,
+                            width="stretch",
+                            hide_index=True
+                        )
+
+                        with st.expander(
+                            "View retrieved document passages"
+                        ):
+
+                            for i, item in enumerate(
+                                retrieved,
+                                start=1
+                            ):
+
+                                st.markdown(
+                                    f"**Passage {i}: "
+                                    f"{item['source']} "
+                                    f"(Page {item['page']})**"
+                                )
+
+                                st.write(item["text"])
+
+                                st.caption(
+                                    "Similarity: "
+                                    f"{item['similarity']:.3f}"
+                                )
+
+                                st.divider()
+
+            except Exception as e:
 
                 st.error(
-                    f"Index creation failed: {exc}"
+                    f"Answer generation failed: {str(e)}"
                 )
 
-    if ss.store:
-
-        st.success(
-            "Index built successfully.\n\n"
-            + ss.store["summary"]
-        )
-
-    else:
-
-        st.caption(
-            "Upload searchable PDFs and build the index."
-        )
-
-    min_score = st.slider(
-        "Minimum similarity to answer",
-        0.0,
-        0.8,
-        DEFAULT_MIN_SCORE,
-        0.05
-    )
-
-    st.markdown("### 02 · About the system")
-
-    st.markdown(
-        "- **Embeddings:** Multilingual MiniLM\n"
-        "- **Retrieval:** FAISS cosine similarity\n"
-        "- **Generation:** Qwen3.5 base + Amharic LoRA adapter\n"
-        "- **Top passages:** 5\n"
-        "- **Chunking:** 180 words\n"
-        "- **Overlap:** Approximately 35 words"
-    )
+                st.exception(e)
 
 
 # ============================================================
-# CHAT INTERFACE
+# PREVIOUS QUESTIONS
 # ============================================================
 
-st.markdown("### 03 · Ask a legal question")
+if st.session_state.chat_history:
 
-if not ss.messages:
+    st.divider()
 
-    st.caption(
-        "Upload your legal PDFs and build the index "
-        "to start asking questions."
-    )
+    with st.expander("Previous questions"):
 
-for message in ss.messages:
+        for item in reversed(
+            st.session_state.chat_history
+        ):
 
-    with st.chat_message(message["role"]):
+            st.markdown(
+                f"**ጥያቄ:** {item['question']}"
+            )
 
-        st.markdown(message["content"])
+            st.markdown(
+                f"**መልስ:** {item['answer']}"
+            )
 
-
-if ss.messages and st.button("Clear conversation"):
-
-    ss.messages = []
-    ss.sources = []
-
-    st.rerun()
+            st.divider()
 
 
-question = st.chat_input(
-    "ጥያቄዎን በአማርኛ ይጻፉ...",
-    disabled=ss.store is None
+# ============================================================
+# DISCLAIMER
+# ============================================================
+
+st.markdown(
+    """
+    <div class="disclaimer">
+    This application provides document-based legal information
+    for research and informational purposes only. It does not
+    replace professional legal advice. Answers should be verified
+    against the original legal documents.
+    </div>
+    """,
+    unsafe_allow_html=True
 )
-
-
-if question and question.strip():
-
-    question = question.strip()
-
-    ss.messages.append({
-        "role": "user",
-        "content": question
-    })
-
-    with st.chat_message("user"):
-
-        st.markdown(question)
-
-    with st.chat_message("assistant"):
-
-        slot = st.container()
-
-        try:
-
-            answer, ss.sources = answer_question(
-                question,
-                ss.store,
-                slot,
-                min_score
-            )
-
-        except Exception as exc:
-
-            answer = (
-                f"መልስ ማመንጨት አልተሳካም፦ {exc}"
-            )
-
-            ss.sources = []
-
-        st.markdown(answer)
-
-    ss.messages.append({
-        "role": "assistant",
-        "content": answer
-    })
-
-
-# ============================================================
-# RETRIEVED SOURCES
-# ============================================================
-
-with st.expander(
-    "Retrieved document sources",
-    expanded=False
-):
-
-    if ss.sources:
-
-        st.caption(
-            "Evidence retrieved for the latest question."
-        )
-
-        st.dataframe(
-            ss.sources,
-            hide_index=True,
-            use_container_width=True
-        )
-
-    else:
-
-        st.caption(
-            "Sources will appear here after asking a question."
-        )
-
-
-# ============================================================
-# RESEARCH INFORMATION
-# ============================================================
-
-with st.expander(
-    "About this research demonstration",
-    expanded=False
-):
-
-    st.markdown("""
-**Pipeline:**
-
-PDF extraction → Text cleaning → Sentence-aware chunking
-→ Multilingual embeddings → FAISS retrieval
-→ Amharic answer generation.
-
-**Generation base model:**
-`unsloth/Qwen3.5-2B`
-
-**Amharic LoRA adapter:**
-`b1n1yam/qwen-amh-2b`
-
-**Embedding model:**
-`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`
-
-The document index is created from PDFs uploaded during
-the current browser session.
-
-Scanned PDFs require OCR before indexing.
-""")
-
-st.markdown("""
-<div id="disclaimer">
-
-<b>Legal Disclaimer</b><br>
-
-This application is an experimental research demonstration,
-not a substitute for advice from a qualified legal professional.
-
-Answers are generated from uploaded documents and may be
-incomplete or incorrect. Always verify the original documents.
-
-</div>
-""", unsafe_allow_html=True)
