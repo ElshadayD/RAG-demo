@@ -2,7 +2,7 @@
 
 # Amharic Legal Knowledge Assistant
 
-A Gradio research demonstration that answers Amharic legal questions using uploaded PDF documents and Retrieval-Augmented Generation (RAG).
+A research demonstration that answers Amharic legal questions using uploaded PDF documents and Retrieval-Augmented Generation (RAG).
 
 ## Models
 
