@@ -1,13 +1,4 @@
----
-title: Amharic Legal Knowledge Assistant
-emoji: ⚖️
-colorFrom: cyan
-colorTo: blue
-sdk: streamlit
-sdk_version: 1.45.0
-app_file: app.py
-pinned: false
----
+
 
 # Amharic Legal Knowledge Assistant
 
