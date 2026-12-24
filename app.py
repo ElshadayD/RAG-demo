@@ -1,302 +1,289 @@
-"""Usage: python upgrade_app.py your_app.py  (writes legal_assistant.py, original untouched)"""
-import sys
-s=open(sys.argv[1],encoding="utf-8-sig").read()
+import html
+import re
+import unicodedata
 
-def between(a,b,new):
-    global s
-    i=s.index(a); j=s.index(b,i); s=s[:i]+new+s[j:]
-def sub(a,b):
-    global s
-    assert a in s,a; s=s.replace(a,b,1)
+import numpy as np
+import pymupdf
+import streamlit as st
+import torch
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
+from transformers import AutoModelForCausalLM, AutoTokenizer
 
-sub("CHUNK_WORDS = 170","CHUNK_WORDS = 100"); sub("CHUNK_OVERLAP = 30","CHUNK_OVERLAP = 20")
+st.set_page_config(page_title="Amharic Legal Assistant", page_icon="⚖️",
+                   layout="wide", initial_sidebar_state="expanded")
 
-# ---------- style ----------
-between('st.markdown(\n    """\n    <style>', '# ============================================================\n# MODEL LOADING', '''st.markdown("""
+MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
+N_THREADS = 2
+MAX_NEW_TOKENS = 180
+MAX_INPUT_TOKENS = 1024 - MAX_NEW_TOKENS
+CHUNK_WORDS = 100
+CHUNK_OVERLAP = 20
+TOP_K = 4
+MAX_CONTEXT_TOKENS = 600
+
+st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+Ethiopic:wght@400;500;700&family=Noto+Serif+Ethiopic:wght@600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Noto+Sans+Ethiopic:wght@400;500;700&family=Noto+Serif+Ethiopic:wght@700&display=swap');
 .stApp{background:#f6f7f4;color:#1f2a27}
 .block-container{max-width:920px;padding-top:3rem}
-.stApp p,.stApp li,.stApp label,.stApp textarea,.stApp button{font-family:'Noto Sans Ethiopic',sans-serif}
-h1,h2,h3{font-family:'Noto Serif Ethiopic',serif!important;color:#14352c!important}
-p,li,label{color:#35433f}
+.stApp p,.stApp li,.stApp label,.stApp textarea{font-family:'Noto Sans Ethiopic',sans-serif}
+.stApp h1,.stApp h2,.stApp h3{font-family:'Noto Serif Ethiopic',serif;color:#14352c}
+.stApp p,.stApp li,.stApp label{color:#35433f}
 .hero{background:#14352c;border-bottom:4px solid #b8933f;border-radius:14px;padding:28px 32px;margin-bottom:22px}
 .hero .t{font:700 28px/1.4 'Noto Serif Ethiopic',serif;color:#fff}
 .hero .s{color:#cfdcd6;margin-top:6px;font-size:14px}
 section[data-testid="stSidebar"]{background:#eaeee8;border-right:1px solid #d8ded6}
-.stButton button,.stFormSubmitButton button,.stDownloadButton button{border-radius:8px;border:1px solid #14352c;min-height:42px;background:#fff}
-.stButton button p,.stDownloadButton button p{color:#14352c}
-button[kind^="primary"]{background:#14352c!important}
-button[kind^="primary"] p{color:#fff!important}
-textarea{background:#fff!important;color:#1f2a27!important;line-height:1.7!important}
+.stApp button{border-radius:8px;border-color:#14352c;background:#fff}
+.stApp button p{color:#14352c}
+.stApp button[kind^="primary"]{background:#14352c}
+.stApp button[kind^="primary"] p{color:#fff}
+.stApp textarea{background:#fff;color:#1f2a27;line-height:1.7}
 [data-testid="stForm"],[data-testid="stExpander"]{background:#fff;border:1px solid #dde2dc;border-radius:12px}
 .st-key-answer{background:#fff;border:1px solid #dde2dc;border-left:5px solid #b8933f;border-radius:12px;padding:24px 30px}
 .st-key-answer p,.st-key-answer li{font-size:16px;line-height:2;color:#1f2a27}
 .doc{background:#fff;border:1px solid #d8ded6;border-radius:8px;padding:10px 12px;margin-bottom:8px;font-size:13px;overflow-wrap:anywhere}
 .doc span{display:block;color:#6b7a75;font-size:12px}
-.app-footer{text-align:center;color:#6b7a75;font-size:12px;margin-top:36px}
 </style>
 """, unsafe_allow_html=True)
 
 
-''')
+@st.cache_resource(show_spinner="Loading Amharic language model...")
+def get_model():
+    torch.set_num_threads(N_THREADS)
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_REPO, use_fast=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        MODEL_REPO, torch_dtype=torch.float32, low_cpu_mem_usage=True)
+    model.to("cpu")
+    model.eval()
+    return model, tokenizer
 
-# ---------- context, prompt, generation ----------
-between('def build_context(results, tokenizer):', '# ============================================================\n# SESSION STATE', '''def build_messages(question, context):
 
-    # Short instructions work better than long rule lists on a 400M model,
-    # and they leave more room for the document text.
-    if re.search(r"[\\u1200-\\u137F]", question):
-        system = (
-            "አንተ የሕግ ሰነድ ረዳት ነህ። ከታች በቀረበው ጽሑፍ ላይ ብቻ ተመስርተህ "
-            "ግልጽና አጭር መልስ በአማርኛ ስጥ። መረጃው ከሌለ እንደሌለ ተናገር።"
-        )
-        user = f"ጽሑፍ፦\\n{context}\\n\\nጥያቄ፦ {question}"
+def normalize_text(text):
+    text = unicodedata.normalize("NFC", str(text or "")).replace("\x00", " ")
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def process_pdf(pdf_bytes, filename):
+    chunks, page_count = [], 0
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:
+        for number, page in enumerate(document, 1):
+            words = normalize_text(page.get_text("text")).split()
+            if not words:
+                continue
+            page_count += 1
+            for start in range(0, len(words), CHUNK_WORDS - CHUNK_OVERLAP):
+                text = " ".join(words[start:start + CHUNK_WORDS])
+                if len(text) > 20:
+                    chunks.append({"text": text, "filename": filename, "page": number})
+                if start + CHUNK_WORDS >= len(words):
+                    break
+    return chunks, page_count
+
+
+def retrieve(question):
+    scores = cosine_similarity(
+        st.session_state.vectorizer.transform([normalize_text(question)]),
+        st.session_state.matrix).flatten()
+    return [{**st.session_state.chunks[i], "score": float(scores[i])}
+            for i in np.argsort(scores)[::-1][:TOP_K] if scores[i] > 0]
+
+
+def build_messages(question, context):
+    # Short instructions suit a 400M model and leave room for the documents.
+    if re.search(r"[\u1200-\u137F]", question):
+        system = ("አንተ የሕግ ሰነድ ረዳት ነህ። ከታች በቀረበው ጽሑፍ ላይ ብቻ ተመስርተህ "
+                  "ግልጽና አጭር መልስ በአማርኛ ስጥ። መረጃው ከሌለ እንደሌለ ተናገር።")
+        user = f"ጽሑፍ፦\n{context}\n\nጥያቄ፦ {question}"
     else:
-        system = (
-            "You are a legal document assistant. Answer clearly and briefly "
-            "using only the text provided. If it does not contain the answer, "
-            "say so."
-        )
-        user = f"Text:\\n{context}\\n\\nQuestion: {question}"
-
-    return [
-        {"role": "system", "content": system},
-        {"role": "user", "content": user},
-    ]
+        system = ("You are a legal document assistant. Answer clearly and briefly "
+                  "using only the text provided. If it does not contain the answer, say so.")
+        user = f"Text:\n{context}\n\nQuestion: {question}"
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
-def count_prompt_tokens(question, context, tokenizer):
-
-    return len(tokenizer.apply_chat_template(
-        build_messages(question, context),
-        add_generation_prompt=True,
-        tokenize=True,
-        return_dict=True,
-    )["input_ids"])
+def encode_prompt(question, context, tokenizer):
+    return tokenizer.apply_chat_template(
+        build_messages(question, context), add_generation_prompt=True,
+        tokenize=True, return_dict=True, return_tensors="pt")
 
 
 def build_context(question, results, tokenizer):
-
-    # Fit the excerpts into the space actually left, so the instructions
-    # and question are never cut off.
-    remaining = min(
-        MAX_CONTEXT_TOKENS,
-        MAX_INPUT_TOKENS - count_prompt_tokens(question, "", tokenizer) - 16,
-    )
-
+    used_by_prompt = encode_prompt(question, "", tokenizer)["input_ids"].shape[1]
+    remaining = min(MAX_CONTEXT_TOKENS, MAX_INPUT_TOKENS - used_by_prompt - 16)
     parts, used = [], []
-
     for result in results:
-
         if remaining < 40:
             break
-
-        tokens = tokenizer.encode(
-            result["text"], add_special_tokens=False
-        )[:remaining]
-
-        parts.append(
-            tokenizer.decode(tokens, skip_special_tokens=True)
-            .rstrip("\\ufffd")
-        )
+        tokens = tokenizer.encode(result["text"], add_special_tokens=False)[:remaining]
+        parts.append(tokenizer.decode(tokens).rstrip("\ufffd"))
         used.append(result)
         remaining -= len(tokens) + 2
+    return "\n\n".join(parts), used
 
-    return "\\n\\n".join(parts), used
 
-
-def polish_answer(text, hit_limit=False):
-
+def polish_answer(text, hit_limit):
     text = unicodedata.normalize("NFC", text)
-    text = re.sub(r"<\\|[^>]*\\|>", "", text).replace("\\ufffd", "").strip()
-
+    text = re.sub(r"<\|[^>]*\|>", "", text).replace("\ufffd", "").strip()
     # Put list items on their own lines.
-    text = re.sub(r"(?<=[።፦:?!.])[ \\t]+(?=(?:\\d{1,2}[.)]|[•*])[ \\t]+\\D)", "\\n", text)
-    text = re.sub(r"(?m)^[•*]\\s*", "- ", text)
-
-    # Drop repeated sentences while keeping line breaks.
+    text = re.sub(r"(?<=[።፦:?!.])[ \t]+(?=(?:\d{1,2}[.)]|[•*])[ \t]+\D)", "\n", text)
+    text = re.sub(r"(?m)^[•*]\s+", "- ", text)
+    # Drop repeated sentences.
     seen, lines = set(), []
-
-    for line in text.split("\\n"):
+    for line in text.split("\n"):
         kept = []
-        for sentence in re.split(r"(?<=[።?!])\\s*|(?<=\\D\\.)\\s+", line.strip()):
-            key = re.sub(r"\\W", "", sentence).lower()
+        for sentence in re.split(r"(?<=[።?!])\s*|(?<=\D\.)\s+", line.strip()):
+            key = re.sub(r"\W", "", sentence).lower()
             if sentence and key not in seen:
                 kept.append(sentence)
                 seen.add(key)
         if kept:
             lines.append(" ".join(kept))
-
-    text = "\\n".join(lines)
-
-    # If generation ran out of room, remove the unfinished last sentence.
+    text = "\n".join(lines)
+    # Remove an unfinished last sentence.
     if hit_limit:
-        ends = [m.end() for m in re.finditer(r"[።?!]|(?<=\\D)\\.(?=\\s|$)", text)]
+        ends = [m.end() for m in re.finditer(r"[።?!]|(?<=\D)\.(?=\s|$)", text)]
         if ends:
             text = text[:ends[-1]]
+    return re.sub(r"\n(?!- |\d{1,2}[.)])", "\n\n", text).strip()
 
-    # Blank lines between paragraphs, but keep lists compact.
-    return re.sub(r"\\n(?!- |\\d{1,2}[.)])", "\\n\\n", text).strip()
-
-
-# ============================================================
-# GENERATE ANSWER
-# ============================================================
 
 @torch.inference_mode()
 def generate_answer(question, context, model, tokenizer):
-
-    inputs = tokenizer.apply_chat_template(
-        build_messages(question, context),
-        add_generation_prompt=True,
-        tokenize=True,
-        return_dict=True,
-        return_tensors="pt",
-    )
-
+    inputs = encode_prompt(question, context, tokenizer)
     length = inputs["input_ids"].shape[1]
-
     if length > MAX_INPUT_TOKENS:
         raise ValueError("Your question is too long. Please shorten it.")
-
-    stop_ids = {tokenizer.eos_token_id}
-    eot = tokenizer.convert_tokens_to_ids("<|eot_id|>")
-
-    if eot is not None and eot != tokenizer.unk_token_id:
-        stop_ids.add(eot)
-
-    stop_ids.discard(None)
-
+    stop_ids = {tokenizer.eos_token_id,
+                tokenizer.convert_tokens_to_ids("<|eot_id|>")}
+    stop_ids -= {None, tokenizer.unk_token_id}
+    pad_id = tokenizer.pad_token_id
     output = model.generate(
-        **inputs,
-        max_new_tokens=MAX_NEW_TOKENS,
-        do_sample=False,
-        repetition_penalty=1.15,
-        # A size of 3 can block normal Amharic word endings and legal phrases.
-        no_repeat_ngram_size=6,
+        **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+        repetition_penalty=1.15, no_repeat_ngram_size=6,
         eos_token_id=list(stop_ids),
-        pad_token_id=(
-            tokenizer.pad_token_id
-            if tokenizer.pad_token_id is not None
-            else tokenizer.eos_token_id
-        ),
-        use_cache=True,
-    )
-
+        pad_token_id=pad_id if pad_id is not None else tokenizer.eos_token_id,
+        use_cache=True)
     new_ids = output[0, length:]
-
-    return polish_answer(
-        tokenizer.decode(new_ids, skip_special_tokens=True),
-        hit_limit=(
-            len(new_ids) >= MAX_NEW_TOKENS
-            and int(new_ids[-1]) not in stop_ids
-        ),
-    )
+    hit_limit = len(new_ids) >= MAX_NEW_TOKENS and int(new_ids[-1]) not in stop_ids
+    return polish_answer(tokenizer.decode(new_ids, skip_special_tokens=True), hit_limit)
 
 
-''')
+def empty_library():
+    return {"chunks": [], "vectorizer": None, "matrix": None,
+            "documents": [], "history": []}
 
-# ---------- header, sidebar ----------
-between('st.markdown(\n    """\n    <div class="app-header">', '# ============================================================\n# SIDEBAR', '''st.markdown(
+
+for key, value in empty_library().items():
+    st.session_state.setdefault(key, value)
+
+st.markdown(
     '<div class="hero"><div class="t">⚖️ የሕግ ሰነድ ረዳት</div>'
-    '<div class="s">Amharic Legal Document Assistant. Ask about your '
-    'Ethiopian legal documents in Amharic or English.</div></div>',
-    unsafe_allow_html=True,
-)
+    '<div class="s">Amharic Legal Document Assistant. Ask about your Ethiopian '
+    'legal documents in Amharic or English.</div></div>', unsafe_allow_html=True)
 
+with st.sidebar:
+    st.markdown("## Document library")
+    files = st.file_uploader("Upload PDF files", type=["pdf"], accept_multiple_files=True)
 
-''')
-between('            st.markdown(\n                f"""\n                <div class="document-card">', '        st.caption(\n            f"{len', '''            st.markdown(
-                f'<div class="doc">📄 {html.escape(document["filename"])}'
-                f'<span>{document["pages"]} pages, '
-                f'{document["chunks"]} passages</span></div>',
-                unsafe_allow_html=True,
-            )
+    if st.button("Process documents", type="primary", use_container_width=True):
+        if not files:
+            st.warning("Upload at least one PDF document.")
+        else:
+            chunks, documents = [], []
+            with st.spinner("Reading documents..."):
+                for file in files:
+                    try:
+                        new_chunks, pages = process_pdf(file.getvalue(), file.name)
+                        chunks.extend(new_chunks)
+                        documents.append({"filename": file.name, "pages": pages,
+                                          "chunks": len(new_chunks)})
+                    except Exception as e:
+                        st.error(f"Could not process {file.name}: {e}")
+            if chunks:
+                vectorizer = TfidfVectorizer(
+                    analyzer="char_wb", ngram_range=(2, 5),
+                    sublinear_tf=True, max_features=150000)
+                matrix = vectorizer.fit_transform([c["text"] for c in chunks])
+                st.session_state.update(
+                    chunks=chunks, vectorizer=vectorizer, matrix=matrix,
+                    documents=documents, history=[])
+                st.success("Document library is ready.")
+            else:
+                st.error("No readable text was found. Scanned PDFs need OCR first.")
 
-''')
+    for document in st.session_state.documents:
+        st.markdown(
+            f'<div class="doc">📄 {html.escape(document["filename"])}'
+            f'<span>{document["pages"]} pages, {document["chunks"]} passages</span></div>',
+            unsafe_allow_html=True)
 
-# ---------- main area ----------
-between('    st.markdown("### Document Question Answering")', 'else:\n\n    # ----', '''    st.markdown("### Start with your documents")
+    if st.button("Clear library", use_container_width=True):
+        st.session_state.update(empty_library())
+        st.rerun()
 
-    st.markdown(
-        "1. Upload one or more PDF files in the sidebar.\\n"
-        "2. Select **Process Documents**.\\n"
-        "3. Ask a question in Amharic or English."
-    )
+    st.caption("Model: Llama 3.2 400M Amharic Instruct")
 
-''')
-between('    # LIBRARY OVERVIEW', '    # --------------------------------------------------------\n    # QUESTION INTERFACE', '''
-''')
-sub('''                    context = build_context(
-                        results,
-                        tokenizer,
-                    )''','''                    context, results = build_context(
-                        question,
-                        results,
-                        tokenizer,
-                    )''')
+if not st.session_state.chunks:
+    st.markdown("### Start with your documents")
+    st.markdown("1. Upload one or more PDF files in the sidebar.\n"
+                "2. Select **Process documents**.\n"
+                "3. Ask a question in Amharic or English.")
+else:
+    with st.form("question_form"):
+        question = st.text_area("Your question", height=115,
+                                placeholder="የሥራ ውል ሕጋዊ መስፈርቶች ምንድናቸው?")
+        asked = st.form_submit_button("Generate answer", type="primary",
+                                      use_container_width=True)
 
-between('    # DISPLAY LATEST ANSWER', '# ============================================================\n# FOOTER', '''    # DISPLAY LATEST ANSWER
-    # --------------------------------------------------------
+    if asked:
+        if not question.strip():
+            st.warning("Enter a question first.")
+        else:
+            try:
+                results = retrieve(question)
+                if not results:
+                    st.warning("No relevant passages found. Try rephrasing your question.")
+                else:
+                    model, tokenizer = get_model()
+                    context, used = build_context(question, results, tokenizer)
+                    with st.spinner("Preparing your answer..."):
+                        answer = generate_answer(question, context, model, tokenizer)
+                    if answer:
+                        st.session_state.history.append(
+                            {"question": question, "answer": answer, "sources": used})
+                    else:
+                        st.warning("The model returned an empty answer. Try rephrasing.")
+            except Exception as e:
+                st.error(f"Could not generate an answer: {e}")
 
     if st.session_state.history:
-
         latest = st.session_state.history[-1]
-
-        source_list = list(dict.fromkeys(
-            f"{r['filename']}, page {r['page']}"
-            for r in latest["sources"]
-        ))
-
+        sources = "; ".join(dict.fromkeys(
+            f"{r['filename']}, page {r['page']}" for r in latest["sources"]))
         answer_tab, source_tab, history_tab = st.tabs(
-            ["Answer", "Sources", "Earlier questions"]
-        )
+            ["Answer", "Sources", "Earlier questions"])
 
         with answer_tab:
-
             with st.container(key="answer"):
                 st.caption(latest["question"])
                 st.markdown(latest["answer"])
-                st.caption("Based on: " + "; ".join(source_list))
-
-            st.caption(
-                "AI-generated. Check important points against "
-                "the original legislation."
-            )
-
+                st.caption(f"Based on: {sources}")
+            st.caption("AI-generated. Check important points against the original legislation.")
             st.download_button(
-                "Download answer",
-                data=(
-                    f"Question:\\n{latest['question']}\\n\\n"
-                    f"Answer:\\n{latest['answer']}\\n\\n"
-                    "Sources:\\n- " + "\\n- ".join(source_list) + "\\n"
-                ),
-                file_name="legal_answer.txt",
-                mime="text/plain",
-            )
+                "Download answer", file_name="legal_answer.txt", mime="text/plain",
+                data=f"Question:\n{latest['question']}\n\nAnswer:\n{latest['answer']}"
+                     f"\n\nSources:\n{sources}\n")
 
         with source_tab:
-
-            for i, result in enumerate(latest["sources"], 1):
-                with st.expander(
-                    f"{result['filename']}, page {result['page']}",
-                    expanded=(i == 1),
-                ):
+            for i, result in enumerate(latest["sources"]):
+                with st.expander(f"{result['filename']}, page {result['page']}",
+                                 expanded=i == 0):
                     st.write(result["text"])
-                    st.caption(f"Match score: {result['score']:.3f}")
 
         with history_tab:
-
             if len(st.session_state.history) == 1:
                 st.caption("Your earlier questions will appear here.")
-
             for item in reversed(st.session_state.history[:-1]):
                 with st.expander(item["question"]):
                     st.markdown(item["answer"])
-
-
-''')
-compile(s,"legal_assistant.py","exec")
-open("legal_assistant.py","w",encoding="utf-8").write(s)
-print("Created legal_assistant.py")
