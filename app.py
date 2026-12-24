@@ -6,12 +6,13 @@ import unicodedata
 
 import numpy as np
 import pymupdf
-import sentencepiece as spm
 import streamlit as st
 import torch
 
-from huggingface_hub import hf_hub_download
-from transformers import LlamaForCausalLM
+from transformers import (
+    AutoTokenizer,
+    AutoModelForCausalLM,
+)
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -27,25 +28,22 @@ st.set_page_config(
     layout="wide",
 )
 
-MODEL_REPO = "fidelizML/AmhariXLM-0.5B"
+MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
 
 N_THREADS = 2
 
-MAX_NEW_TOKENS = 100
+MAX_NEW_TOKENS = 180
 
-# Model context window is 250 tokens.
-MODEL_CONTEXT = 250
+MODEL_CONTEXT = 1024
 
-# Leave room for the generated answer.
-MAX_INPUT_TOKENS = MODEL_CONTEXT - MAX_NEW_TOKENS - 1
+MAX_INPUT_TOKENS = MODEL_CONTEXT - MAX_NEW_TOKENS
 
-# Retrieval settings
 CHUNK_WORDS = 170
 CHUNK_OVERLAP = 30
+
 TOP_K = 4
 
-# Keep the retrieved passages short enough for the model.
-MAX_CONTEXT_TOKENS = 85
+MAX_CONTEXT_TOKENS = 600
 
 
 # ============================================================
@@ -56,33 +54,28 @@ st.markdown(
     """
     <style>
 
-    /* Main application background */
     .stApp {
         background-color: #f5f7fb !important;
         color: #172b4d !important;
     }
 
-    /* Main content */
     .block-container {
         max-width: 1100px;
         padding-top: 1.8rem;
         padding-bottom: 3rem;
     }
 
-    /* All ordinary text */
+    /* Main text */
     .stApp p,
-    .stApp span,
     .stApp label,
-    .stApp li,
     .stApp h1,
     .stApp h2,
     .stApp h3,
     .stApp h4,
-    .stApp div[data-testid="stMarkdownContainer"] {
-        color: #172b4d;
+    .stApp li {
+        color: #172b4d !important;
     }
 
-    /* Header */
     .main-title {
         color: #17345c !important;
         font-size: 2rem;
@@ -101,13 +94,17 @@ st.markdown(
         background-color: #edf1f7 !important;
     }
 
-    section[data-testid="stSidebar"] * {
+    section[data-testid="stSidebar"] p,
+    section[data-testid="stSidebar"] span,
+    section[data-testid="stSidebar"] label,
+    section[data-testid="stSidebar"] h1,
+    section[data-testid="stSidebar"] h2,
+    section[data-testid="stSidebar"] h3 {
         color: #172b4d !important;
     }
 
-    /* Text input */
-    .stTextArea textarea,
-    .stTextInput input {
+    /* Text area */
+    .stTextArea textarea {
         background-color: #ffffff !important;
         color: #172b4d !important;
         border: 1px solid #cbd5e1 !important;
@@ -125,15 +122,18 @@ st.markdown(
         border: none !important;
         border-radius: 8px !important;
         font-weight: 600;
-        padding: .55rem 1rem;
+    }
+
+    .stButton > button p,
+    .stButton > button span {
+        color: #ffffff !important;
     }
 
     .stButton > button:hover {
         background-color: #19477f !important;
-        color: #ffffff !important;
     }
 
-    /* Answer container */
+    /* Answer */
     .answer-box {
         background-color: #eaf2ff !important;
         color: #172b4d !important;
@@ -147,18 +147,20 @@ st.markdown(
         white-space: pre-wrap;
     }
 
+    .answer-box,
     .answer-box * {
         color: #172b4d !important;
     }
 
-    /* Source containers */
+    /* Expanders */
     div[data-testid="stExpander"] {
         background-color: #ffffff !important;
         border: 1px solid #dce3ec !important;
         border-radius: 8px;
     }
 
-    div[data-testid="stExpander"] * {
+    div[data-testid="stExpander"] p,
+    div[data-testid="stExpander"] span {
         color: #172b4d !important;
     }
 
@@ -168,12 +170,15 @@ st.markdown(
         border-radius: 8px;
     }
 
+    div[data-testid="stFileUploader"] * {
+        color: #172b4d !important;
+    }
+
     /* Alerts */
     div[data-testid="stAlert"] p {
         color: #172b4d !important;
     }
 
-    /* Dividers */
     hr {
         border-color: #dce3ec !important;
     }
@@ -185,52 +190,30 @@ st.markdown(
 
 
 # ============================================================
-# MODEL DOWNLOAD
-# ============================================================
-
-@st.cache_resource(show_spinner="Downloading AmhariXLM-0.5B...")
-def download_model_files():
-
-    tokenizer_path = hf_hub_download(
-        repo_id=MODEL_REPO,
-        filename="tokenizer.model",
-    )
-
-    return tokenizer_path
-
-
-# ============================================================
 # MODEL LOADING
 # ============================================================
 
-@st.cache_resource(show_spinner="Loading AmhariXLM-0.5B...")
+@st.cache_resource(show_spinner="Downloading Amharic model...")
 def get_model():
-
-    tokenizer_path = download_model_files()
-
-    sp = spm.SentencePieceProcessor(
-        model_file=tokenizer_path
-    )
 
     torch.set_num_threads(N_THREADS)
 
-    model = LlamaForCausalLM.from_pretrained(
+    tokenizer = AutoTokenizer.from_pretrained(
+        MODEL_REPO,
+        use_fast=True,
+    )
+
+    model = AutoModelForCausalLM.from_pretrained(
         MODEL_REPO,
         torch_dtype=torch.float32,
         low_cpu_mem_usage=True,
     )
 
     model.to("cpu")
+
     model.eval()
 
-    im_end_id = sp.piece_to_id("<|im_end|>")
-
-    if im_end_id < 0:
-        raise ValueError(
-            "The tokenizer does not contain <|im_end|>."
-        )
-
-    return model, sp, im_end_id
+    return model, tokenizer
 
 
 # ============================================================
@@ -266,9 +249,9 @@ def extract_pdf_text(pdf_bytes):
 
     for page_number, page in enumerate(document):
 
-        text = page.get_text("text")
-
-        text = normalize_text(text)
+        text = normalize_text(
+            page.get_text("text")
+        )
 
         if text:
 
@@ -303,7 +286,9 @@ def create_chunks(pages, filename):
 
             end = start + CHUNK_WORDS
 
-            chunk_text = " ".join(words[start:end])
+            chunk_text = " ".join(
+                words[start:end]
+            )
 
             if len(chunk_text.strip()) > 20:
 
@@ -322,7 +307,7 @@ def create_chunks(pages, filename):
 
 
 # ============================================================
-# TF-IDF RETRIEVAL
+# BUILD SEARCH INDEX
 # ============================================================
 
 def build_index(chunks):
@@ -349,7 +334,7 @@ def build_index(chunks):
 
 
 # ============================================================
-# RETRIEVE RELEVANT DOCUMENTS
+# RETRIEVAL
 # ============================================================
 
 def retrieve_documents(
@@ -391,10 +376,10 @@ def retrieve_documents(
 
 
 # ============================================================
-# BUILD TOKEN-LIMITED LEGAL CONTEXT
+# BUILD TOKEN-LIMITED CONTEXT
 # ============================================================
 
-def build_context(results, sp):
+def build_context(results, tokenizer):
 
     context_parts = []
 
@@ -403,13 +388,16 @@ def build_context(results, sp):
     for result in results:
 
         source = (
-            f"[Source: {result['filename']}, "
+            f"[Document: {result['filename']}, "
             f"Page: {result['page']}]\n"
         )
 
         content = source + result["text"]
 
-        tokens = sp.encode_as_ids(content)
+        tokens = tokenizer.encode(
+            content,
+            add_special_tokens=False,
+        )
 
         remaining = MAX_CONTEXT_TOKENS - used_tokens
 
@@ -424,7 +412,10 @@ def build_context(results, sp):
             continue
 
         context_parts.append(
-            sp.decode(tokens)
+            tokenizer.decode(
+                tokens,
+                skip_special_tokens=True,
+            )
         )
 
         used_tokens += len(tokens)
@@ -433,46 +424,49 @@ def build_context(results, sp):
 
 
 # ============================================================
-# CHATML PROMPT CONSTRUCTION
+# BUILD CHAT PROMPT
 # ============================================================
 
-def build_prompt(question, context, sp):
+def build_messages(question, context):
 
-    instruction = (
-        "Answer the user's question using the legal "
-        "document excerpts. Be clear and concise. "
-        "Use the language of the question. "
-        "Do not invent laws, articles, or facts. "
-        "If the documents do not contain the answer, "
-        "say that the information is not available "
-        "in the provided documents."
-    )
+    system_message = """
+You are an Amharic and English legal document assistant.
 
-    user_message = (
-        f"{instruction}\n\n"
-        f"Legal document excerpts:\n"
-        f"{context}\n\n"
-        f"Question: {question}"
-    )
+Your task is to answer questions using the supplied legal documents.
 
-    prompt = (
-        f"<|im_start|>user\n"
-        f"{user_message}"
-        f"\n<|im_end|>\n"
-        f"<|im_start|>assistant\n"
-    )
+Instructions:
+1. Answer in the same language as the user's question.
+2. Use clear, natural, understandable language.
+3. Base your answer on the provided documents.
+4. Do not invent legal articles, provisions, dates, or facts.
+5. If the documents do not contain the answer, explicitly say so.
+6. Explain relevant legal provisions in simple language.
+7. Be concise but provide enough detail to answer the question.
+8. Distinguish between what the document explicitly states and your explanation.
+"""
 
-    # The model card requires BOS before the ChatML prompt.
-    input_ids = (
-        [sp.bos_id()]
-        + sp.encode_as_ids(prompt)
-    )
+    user_message = f"""
+LEGAL DOCUMENT EXCERPTS:
 
-    # Preserve the beginning of the prompt and respect
-    # the strict model context limit.
-    input_ids = input_ids[:MAX_INPUT_TOKENS]
+{context}
 
-    return input_ids
+QUESTION:
+
+{question}
+
+Provide an accurate answer based on the excerpts above.
+"""
+
+    return [
+        {
+            "role": "system",
+            "content": system_message.strip(),
+        },
+        {
+            "role": "user",
+            "content": user_message.strip(),
+        },
+    ]
 
 
 # ============================================================
@@ -484,58 +478,74 @@ def generate_answer(
     question,
     context,
     model,
-    sp,
-    im_end_id,
+    tokenizer,
 ):
 
-    input_ids = build_prompt(
+    messages = build_messages(
         question,
         context,
-        sp,
     )
 
-    input_tensor = torch.tensor(
-        [input_ids],
-        dtype=torch.long,
-        device="cpu",
+    # Use the model's official chat template.
+    inputs = tokenizer.apply_chat_template(
+        messages,
+        add_generation_prompt=True,
+        tokenize=True,
+        return_dict=True,
+        return_tensors="pt",
     )
+
+    input_ids = inputs["input_ids"]
+
+    attention_mask = inputs.get("attention_mask")
+
+    # Preserve the end of the prompt, where the question
+    # and generation instructions are located.
+    if input_ids.shape[1] > MAX_INPUT_TOKENS:
+
+        input_ids = input_ids[:, -MAX_INPUT_TOKENS:]
+
+        if attention_mask is not None:
+
+            attention_mask = attention_mask[
+                :, -MAX_INPUT_TOKENS:
+            ]
+
+    generation_inputs = {
+        "input_ids": input_ids,
+    }
+
+    if attention_mask is not None:
+
+        generation_inputs["attention_mask"] = attention_mask
 
     output = model.generate(
-        input_tensor,
+        **generation_inputs,
 
         max_new_tokens=MAX_NEW_TOKENS,
 
         do_sample=False,
 
-        repetition_penalty=1.05,
+        repetition_penalty=1.1,
 
-        eos_token_id=[
-            model.config.eos_token_id,
-            im_end_id,
-        ],
+        no_repeat_ngram_size=3,
 
-        pad_token_id=model.config.pad_token_id,
+        eos_token_id=tokenizer.eos_token_id,
+
+        pad_token_id=tokenizer.pad_token_id
+        if tokenizer.pad_token_id is not None
+        else tokenizer.eos_token_id,
 
         use_cache=True,
     )
 
-    generated_ids = output[0][
-        len(input_ids):
-    ].tolist()
+    generated_ids = output[
+        0, input_ids.shape[1]:
+    ]
 
-    answer = sp.decode(generated_ids)
-
-    # Remove special tokens.
-    answer = answer.replace(
-        "<|im_end|>", ""
-    )
-
-    answer = answer.replace(
-        "<|im_start|>", ""
-    )
-
-    answer = answer.replace(
-        "<|endoftext|>", ""
+    answer = tokenizer.decode(
+        generated_ids,
+        skip_special_tokens=True,
     )
 
     answer = normalize_text(answer)
@@ -711,9 +721,7 @@ with st.sidebar:
 
     else:
 
-        st.caption(
-            "No documents loaded yet."
-        )
+        st.caption("No documents loaded yet.")
 
     if st.button(
         "Clear Documents",
@@ -734,7 +742,7 @@ with st.sidebar:
 
 
 # ============================================================
-# MAIN QUESTION ANSWERING INTERFACE
+# MAIN QUESTION-ANSWERING INTERFACE
 # ============================================================
 
 if not st.session_state.chunks:
@@ -792,23 +800,22 @@ else:
 
                 else:
 
-                    model, sp, im_end_id = get_model()
+                    model, tokenizer = get_model()
 
                     context = build_context(
                         results,
-                        sp,
+                        tokenizer,
                     )
 
                     with st.spinner(
-                        "Generating answer with AmhariXLM-0.5B..."
+                        "Generating answer..."
                     ):
 
                         answer = generate_answer(
                             question,
                             context,
                             model,
-                            sp,
-                            im_end_id,
+                            tokenizer,
                         )
 
                     if not answer:
@@ -822,12 +829,10 @@ else:
 
                         st.markdown("### Answer")
 
-                        safe_answer = html.escape(answer)
-
                         st.markdown(
-                            f'<div class="answer-box">'
-                            f'{safe_answer}'
-                            f'</div>',
+                            '<div class="answer-box">'
+                            + html.escape(answer)
+                            + '</div>',
                             unsafe_allow_html=True,
                         )
 
@@ -850,9 +855,9 @@ else:
                         })
 
                         st.caption(
-                            "AI-generated answers may contain "
-                            "errors. Verify legal interpretations "
-                            "against the original legislation."
+                            "AI-generated answers may contain errors. "
+                            "Verify legal interpretations against "
+                            "the original legislation."
                         )
 
             except Exception as e:
@@ -876,9 +881,7 @@ if st.session_state.history:
         st.session_state.history[:-1]
     ):
 
-        with st.expander(
-            item["question"]
-        ):
+        with st.expander(item["question"]):
 
             st.write(item["answer"])
 
