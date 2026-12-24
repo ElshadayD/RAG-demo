@@ -1,9 +1,8 @@
 
 import gc
-import hashlib
+import html
 import re
 import unicodedata
-from pathlib import Path
 
 import numpy as np
 import pymupdf
@@ -28,21 +27,25 @@ st.set_page_config(
     layout="wide",
 )
 
-MODEL_REPO = "fidelizML/AmhariXLM-120M-v3"
+MODEL_REPO = "fidelizML/AmhariXLM-0.5B"
 
 N_THREADS = 2
-MAX_NEW_TOKENS = 180
 
+MAX_NEW_TOKENS = 100
+
+# Model context window is 250 tokens.
+MODEL_CONTEXT = 250
+
+# Leave room for the generated answer.
+MAX_INPUT_TOKENS = MODEL_CONTEXT - MAX_NEW_TOKENS - 1
+
+# Retrieval settings
 CHUNK_WORDS = 170
 CHUNK_OVERLAP = 30
 TOP_K = 4
 
-# AmhariXLM has a 1024-token context window.
-MAX_CONTEXT_TOKENS = 650
-MAX_PROMPT_TOKENS = 1023
-
-NUMBER_RE = re.compile(r"(?<!\d)\d+")
-NUMERIC_TOKEN_RE = re.compile(r"<N(\d{1,2})>")
+# Keep the retrieved passages short enough for the model.
+MAX_CONTEXT_TOKENS = 85
 
 
 # ============================================================
@@ -52,15 +55,34 @@ NUMERIC_TOKEN_RE = re.compile(r"<N(\d{1,2})>")
 st.markdown(
     """
     <style>
+
+    /* Main application background */
     .stApp {
-        background-color: #fbfcfe;
+        background-color: #f5f7fb !important;
+        color: #172b4d !important;
     }
 
+    /* Main content */
     .block-container {
         max-width: 1100px;
         padding-top: 1.8rem;
+        padding-bottom: 3rem;
     }
 
+    /* All ordinary text */
+    .stApp p,
+    .stApp span,
+    .stApp label,
+    .stApp li,
+    .stApp h1,
+    .stApp h2,
+    .stApp h3,
+    .stApp h4,
+    .stApp div[data-testid="stMarkdownContainer"] {
+        color: #172b4d;
+    }
+
+    /* Header */
     .main-title {
         color: #17345c !important;
         font-size: 2rem;
@@ -74,21 +96,88 @@ st.markdown(
         margin-bottom: 1.2rem;
     }
 
-    .answer-box {
-        background: #eef5ff !important;
-        color: #172b4d !important;
-        border: 1px solid #c8d9f0;
-        border-left: 5px solid #2864b4;
-        border-radius: 10px;
-        padding: 18px 20px;
-        line-height: 1.9;
-        font-size: 1.04rem;
-        overflow-wrap: anywhere;
+    /* Sidebar */
+    section[data-testid="stSidebar"] {
+        background-color: #edf1f7 !important;
     }
 
-    .answer-box, .answer-box p, .answer-box span {
+    section[data-testid="stSidebar"] * {
         color: #172b4d !important;
     }
+
+    /* Text input */
+    .stTextArea textarea,
+    .stTextInput input {
+        background-color: #ffffff !important;
+        color: #172b4d !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 8px !important;
+    }
+
+    .stTextArea textarea::placeholder {
+        color: #8995a5 !important;
+    }
+
+    /* Buttons */
+    .stButton > button {
+        background-color: #245da8 !important;
+        color: #ffffff !important;
+        border: none !important;
+        border-radius: 8px !important;
+        font-weight: 600;
+        padding: .55rem 1rem;
+    }
+
+    .stButton > button:hover {
+        background-color: #19477f !important;
+        color: #ffffff !important;
+    }
+
+    /* Answer container */
+    .answer-box {
+        background-color: #eaf2ff !important;
+        color: #172b4d !important;
+        border: 1px solid #c5d7f0 !important;
+        border-left: 5px solid #2864b4 !important;
+        border-radius: 10px;
+        padding: 20px 22px;
+        line-height: 1.9;
+        font-size: 1.05rem;
+        overflow-wrap: anywhere;
+        white-space: pre-wrap;
+    }
+
+    .answer-box * {
+        color: #172b4d !important;
+    }
+
+    /* Source containers */
+    div[data-testid="stExpander"] {
+        background-color: #ffffff !important;
+        border: 1px solid #dce3ec !important;
+        border-radius: 8px;
+    }
+
+    div[data-testid="stExpander"] * {
+        color: #172b4d !important;
+    }
+
+    /* File uploader */
+    div[data-testid="stFileUploader"] {
+        background-color: #ffffff !important;
+        border-radius: 8px;
+    }
+
+    /* Alerts */
+    div[data-testid="stAlert"] p {
+        color: #172b4d !important;
+    }
+
+    /* Dividers */
+    hr {
+        border-color: #dce3ec !important;
+    }
+
     </style>
     """,
     unsafe_allow_html=True,
@@ -96,55 +185,10 @@ st.markdown(
 
 
 # ============================================================
-# NUMERIC PREPROCESSING
-# Required by AmhariXLM-120M-v3
+# MODEL DOWNLOAD
 # ============================================================
 
-def split_number(number):
-    first_length = len(number) % 2 or 2
-
-    parts = (
-        [number[:first_length]]
-        + [
-            number[i:i + 2]
-            for i in range(first_length, len(number), 2)
-        ]
-    )
-
-    return "".join(f"<N{p}>" for p in parts)
-
-
-def prepare_text(text):
-    if text is None:
-        text = ""
-
-    text = str(text)
-
-    return NUMBER_RE.sub(
-        lambda match: split_number(match.group(0)),
-        text,
-    )
-
-
-def restore_numeric_tokens(text):
-    return NUMERIC_TOKEN_RE.sub(
-        lambda match: match.group(1),
-        text,
-    )
-
-
-def normalize_output(text):
-    return (
-        text.replace("</thought>", "</think>")
-        .replace("<thought>", "<think>")
-    )
-
-
-# ============================================================
-# MODEL DOWNLOAD AND LOADING
-# ============================================================
-
-@st.cache_resource(show_spinner="Downloading AmhariXLM model...")
+@st.cache_resource(show_spinner="Downloading AmhariXLM-0.5B...")
 def download_model_files():
 
     tokenizer_path = hf_hub_download(
@@ -155,18 +199,18 @@ def download_model_files():
     return tokenizer_path
 
 
-@st.cache_resource(show_spinner="Loading AmhariXLM-120M-v3...")
+# ============================================================
+# MODEL LOADING
+# ============================================================
+
+@st.cache_resource(show_spinner="Loading AmhariXLM-0.5B...")
 def get_model():
 
     tokenizer_path = download_model_files()
 
-    # Native SentencePiece tokenizer.
     sp = spm.SentencePieceProcessor(
         model_file=tokenizer_path
     )
-
-    # CPU inference.
-    device = torch.device("cpu")
 
     torch.set_num_threads(N_THREADS)
 
@@ -176,10 +220,17 @@ def get_model():
         low_cpu_mem_usage=True,
     )
 
-    model.to(device)
+    model.to("cpu")
     model.eval()
 
-    return model, sp, device
+    im_end_id = sp.piece_to_id("<|im_end|>")
+
+    if im_end_id < 0:
+        raise ValueError(
+            "The tokenizer does not contain <|im_end|>."
+        )
+
+    return model, sp, im_end_id
 
 
 # ============================================================
@@ -191,7 +242,7 @@ def normalize_text(text):
     if not text:
         return ""
 
-    text = unicodedata.normalize("NFC", text)
+    text = unicodedata.normalize("NFC", str(text))
 
     text = text.replace("\x00", " ")
 
@@ -271,7 +322,7 @@ def create_chunks(pages, filename):
 
 
 # ============================================================
-# DOCUMENT INDEX
+# TF-IDF RETRIEVAL
 # ============================================================
 
 def build_index(chunks):
@@ -283,10 +334,6 @@ def build_index(chunks):
         chunk["text"]
         for chunk in chunks
     ]
-
-    # Character n-grams work better than word-only
-    # matching for Amharic and other morphologically
-    # rich languages.
 
     vectorizer = TfidfVectorizer(
         analyzer="char_wb",
@@ -302,7 +349,7 @@ def build_index(chunks):
 
 
 # ============================================================
-# DOCUMENT RETRIEVAL
+# RETRIEVE RELEVANT DOCUMENTS
 # ============================================================
 
 def retrieve_documents(
@@ -316,10 +363,8 @@ def retrieve_documents(
     if not chunks or vectorizer is None:
         return []
 
-    question = normalize_text(question)
-
     question_vector = vectorizer.transform(
-        [question]
+        [normalize_text(question)]
     )
 
     scores = cosine_similarity(
@@ -346,7 +391,7 @@ def retrieve_documents(
 
 
 # ============================================================
-# TOKEN-AWARE CONTEXT CONSTRUCTION
+# BUILD TOKEN-LIMITED LEGAL CONTEXT
 # ============================================================
 
 def build_context(results, sp):
@@ -355,19 +400,16 @@ def build_context(results, sp):
 
     used_tokens = 0
 
-    for i, result in enumerate(results):
+    for result in results:
 
         source = (
-            f"[Document: {result['filename']}, "
+            f"[Source: {result['filename']}, "
             f"Page: {result['page']}]\n"
         )
 
         content = source + result["text"]
 
-        tokens = sp.encode(
-            prepare_text(content),
-            out_type=int,
-        )
+        tokens = sp.encode_as_ids(content)
 
         remaining = MAX_CONTEXT_TOKENS - used_tokens
 
@@ -378,9 +420,12 @@ def build_context(results, sp):
 
             tokens = tokens[:remaining]
 
-            content = sp.decode(tokens)
+        if not tokens:
+            continue
 
-        context_parts.append(content)
+        context_parts.append(
+            sp.decode(tokens)
+        )
 
         used_tokens += len(tokens)
 
@@ -388,7 +433,50 @@ def build_context(results, sp):
 
 
 # ============================================================
-# MODEL INFERENCE
+# CHATML PROMPT CONSTRUCTION
+# ============================================================
+
+def build_prompt(question, context, sp):
+
+    instruction = (
+        "Answer the user's question using the legal "
+        "document excerpts. Be clear and concise. "
+        "Use the language of the question. "
+        "Do not invent laws, articles, or facts. "
+        "If the documents do not contain the answer, "
+        "say that the information is not available "
+        "in the provided documents."
+    )
+
+    user_message = (
+        f"{instruction}\n\n"
+        f"Legal document excerpts:\n"
+        f"{context}\n\n"
+        f"Question: {question}"
+    )
+
+    prompt = (
+        f"<|im_start|>user\n"
+        f"{user_message}"
+        f"\n<|im_end|>\n"
+        f"<|im_start|>assistant\n"
+    )
+
+    # The model card requires BOS before the ChatML prompt.
+    input_ids = (
+        [sp.bos_id()]
+        + sp.encode_as_ids(prompt)
+    )
+
+    # Preserve the beginning of the prompt and respect
+    # the strict model context limit.
+    input_ids = input_ids[:MAX_INPUT_TOKENS]
+
+    return input_ids
+
+
+# ============================================================
+# GENERATE ANSWER
 # ============================================================
 
 @torch.inference_mode()
@@ -397,82 +485,60 @@ def generate_answer(
     context,
     model,
     sp,
-    device,
+    im_end_id,
 ):
 
-    # Keep the question near the beginning.
-    # AmhariXLM was trained using completion-style prompts,
-    # not ChatML or conversational templates.
-
-    prompt = (
-        f"Question: {question}\n\n"
-        f"Relevant legal document excerpts:\n"
-        f"{context}\n\n"
-        f"Answer the question using the provided "
-        f"legal documents. Give a clear answer in "
-        f"the language of the question. Do not invent "
-        f"legal provisions or information not supported "
-        f"by the documents.\n"
-        f"Answer:\n"
+    input_ids = build_prompt(
+        question,
+        context,
+        sp,
     )
 
-    prepared_prompt = prepare_text(prompt)
-
-    prompt_ids = sp.encode(
-        prepared_prompt,
-        out_type=int,
-    )
-
-    # Respect the model's 1024-token context window.
-    max_input_tokens = max(
-        1,
-        MAX_PROMPT_TOKENS - MAX_NEW_TOKENS,
-    )
-
-    prompt_ids = prompt_ids[:max_input_tokens]
-
-    input_ids = torch.tensor(
-        [prompt_ids],
+    input_tensor = torch.tensor(
+        [input_ids],
         dtype=torch.long,
-        device=device,
+        device="cpu",
     )
 
     output = model.generate(
-        input_ids,
+        input_tensor,
 
         max_new_tokens=MAX_NEW_TOKENS,
 
         do_sample=False,
 
-        pad_token_id=model.config.pad_token_id,
-
-        eos_token_id=model.config.eos_token_id,
-
         repetition_penalty=1.05,
+
+        eos_token_id=[
+            model.config.eos_token_id,
+            im_end_id,
+        ],
+
+        pad_token_id=model.config.pad_token_id,
 
         use_cache=True,
     )
 
-    generated_ids = output[0, len(prompt_ids):].tolist()
+    generated_ids = output[0][
+        len(input_ids):
+    ].tolist()
 
     answer = sp.decode(generated_ids)
 
-    answer = restore_numeric_tokens(answer)
+    # Remove special tokens.
+    answer = answer.replace(
+        "<|im_end|>", ""
+    )
 
-    answer = normalize_output(answer)
+    answer = answer.replace(
+        "<|im_start|>", ""
+    )
 
-    answer = answer.strip()
+    answer = answer.replace(
+        "<|endoftext|>", ""
+    )
 
-    # Hide internal reasoning blocks if present.
-    if "</think>" in answer:
-        answer = answer.split("</think>")[-1].strip()
-
-    answer = re.sub(
-        r"<think>.*?</think>",
-        "",
-        answer,
-        flags=re.DOTALL,
-    ).strip()
+    answer = normalize_text(answer)
 
     return answer
 
@@ -481,20 +547,19 @@ def generate_answer(
 # SESSION STATE
 # ============================================================
 
-if "chunks" not in st.session_state:
-    st.session_state.chunks = []
+DEFAULT_STATE = {
+    "chunks": [],
+    "vectorizer": None,
+    "matrix": None,
+    "documents": [],
+    "history": [],
+}
 
-if "vectorizer" not in st.session_state:
-    st.session_state.vectorizer = None
+for key, value in DEFAULT_STATE.items():
 
-if "matrix" not in st.session_state:
-    st.session_state.matrix = None
+    if key not in st.session_state:
 
-if "documents" not in st.session_state:
-    st.session_state.documents = []
-
-if "history" not in st.session_state:
-    st.session_state.history = []
+        st.session_state[key] = value
 
 
 # ============================================================
@@ -520,7 +585,7 @@ st.divider()
 
 
 # ============================================================
-# SIDEBAR: DOCUMENT UPLOAD
+# SIDEBAR: DOCUMENT MANAGEMENT
 # ============================================================
 
 with st.sidebar:
@@ -543,11 +608,14 @@ with st.sidebar:
 
         if not uploaded_files:
 
-            st.warning("Upload at least one PDF document.")
+            st.warning(
+                "Upload at least one PDF document."
+            )
 
         else:
 
             all_chunks = []
+
             processed_documents = []
 
             progress = st.progress(0)
@@ -582,7 +650,7 @@ with st.sidebar:
                 except Exception as e:
 
                     st.error(
-                        f"Could not process "
+                        f"Error processing "
                         f"{uploaded_file.name}: {e}"
                     )
 
@@ -592,9 +660,13 @@ with st.sidebar:
 
             if all_chunks:
 
-                status.write("Building document search index...")
+                status.write(
+                    "Building document search index..."
+                )
 
-                vectorizer, matrix = build_index(all_chunks)
+                vectorizer, matrix = build_index(
+                    all_chunks
+                )
 
                 st.session_state.chunks = all_chunks
 
@@ -606,12 +678,14 @@ with st.sidebar:
 
                 st.session_state.history = []
 
-                status.success("Documents processed successfully!")
+                status.success(
+                    "Documents processed successfully!"
+                )
 
             else:
 
                 status.error(
-                    "No readable text was found in the uploaded PDFs."
+                    "No readable text found in the PDFs."
                 )
 
     st.divider()
@@ -637,7 +711,9 @@ with st.sidebar:
 
     else:
 
-        st.caption("No documents loaded yet.")
+        st.caption(
+            "No documents loaded yet."
+        )
 
     if st.button(
         "Clear Documents",
@@ -658,7 +734,7 @@ with st.sidebar:
 
 
 # ============================================================
-# MAIN QUESTION-ANSWERING INTERFACE
+# MAIN QUESTION ANSWERING INTERFACE
 # ============================================================
 
 if not st.session_state.chunks:
@@ -674,10 +750,7 @@ else:
 
     question = st.text_area(
         "Enter your question in Amharic or English:",
-        placeholder=(
-            "ስለ የሥራ ውል ሕጋዊ መስፈርቶች "
-            "ምን ይላል?"
-        ),
+        placeholder="የሥራ ውል ሕጋዊ መስፈርቶች ምንድናቸው?",
         height=110,
     )
 
@@ -691,43 +764,43 @@ else:
 
         if not question.strip():
 
-            st.warning("Enter a question first.")
+            st.warning(
+                "Enter a question first."
+            )
 
         else:
 
             try:
 
-                # Retrieve relevant legal passages.
-                with st.spinner("Searching legal documents..."):
+                with st.spinner(
+                    "Searching legal documents..."
+                ):
 
                     results = retrieve_documents(
                         question,
                         st.session_state.chunks,
                         st.session_state.vectorizer,
                         st.session_state.matrix,
-                        top_k=TOP_K,
                     )
 
                 if not results:
 
                     st.warning(
-                        "No sufficiently relevant passages "
-                        "were found in the uploaded documents."
+                        "No relevant passages were found "
+                        "in the uploaded documents."
                     )
 
                 else:
 
-                    # Build context using the native tokenizer.
-                    model, sp, device = get_model()
+                    model, sp, im_end_id = get_model()
 
                     context = build_context(
                         results,
                         sp,
                     )
 
-                    # Generate grounded answer.
                     with st.spinner(
-                        "Generating answer with AmhariXLM..."
+                        "Generating answer with AmhariXLM-0.5B..."
                     ):
 
                         answer = generate_answer(
@@ -735,29 +808,25 @@ else:
                             context,
                             model,
                             sp,
-                            device,
+                            im_end_id,
                         )
 
                     if not answer:
 
                         st.warning(
-                            "The model did not generate an answer. "
+                            "The model returned an empty answer. "
                             "Try rephrasing your question."
                         )
 
                     else:
 
-                        st.session_state.history.append({
-                            "question": question,
-                            "answer": answer,
-                            "sources": results,
-                        })
-
                         st.markdown("### Answer")
+
+                        safe_answer = html.escape(answer)
 
                         st.markdown(
                             f'<div class="answer-box">'
-                            f'{answer}'
+                            f'{safe_answer}'
                             f'</div>',
                             unsafe_allow_html=True,
                         )
@@ -774,11 +843,16 @@ else:
 
                                 st.write(result["text"])
 
+                        st.session_state.history.append({
+                            "question": question,
+                            "answer": answer,
+                            "sources": results,
+                        })
+
                         st.caption(
-                            "Answers are generated using the "
-                            "uploaded documents. Verify important "
-                            "legal interpretations against the "
-                            "original legislation."
+                            "AI-generated answers may contain "
+                            "errors. Verify legal interpretations "
+                            "against the original legislation."
                         )
 
             except Exception as e:
@@ -798,9 +872,13 @@ if st.session_state.history:
 
     st.subheader("Previous Questions")
 
-    for item in reversed(st.session_state.history[:-1]):
+    for item in reversed(
+        st.session_state.history[:-1]
+    ):
 
-        with st.expander(item["question"]):
+        with st.expander(
+            item["question"]
+        ):
 
             st.write(item["answer"])
 
