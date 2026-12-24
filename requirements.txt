@@ -1,10 +1,8 @@
-
 streamlit
-pymupdf
-numpy
-scikit-learn
-transformers
 torch
-accelerate
-safetensors
+transformers
+sentencepiece
 huggingface_hub
+pymupdf
+scikit-learn
+numpy
