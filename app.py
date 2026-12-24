@@ -155,13 +155,20 @@ def build_context(question, sentences, tokenizer):
     return " ".join(parts)
 
 
+def remove_repeats(text):
+    # Glued repeats inside a word: "አገዳአገዳ" -> "አገዳ".
+    text = re.sub(r"([\u1200-\u135A]{3,}?)\1+", r"\1", text)
+    # A word or short phrase (up to 6 words) repeated back to back.
+    return re.sub(r"(?<!\S)([^\s\d]+(?:[ \t]+[^\s\d]+){0,5}?)(?:[ \t]+\1)+(?![^\s።፣፤.?!])",
+                  r"\1", text)
+
+
 def polish_answer(text, hit_limit):
     text = unicodedata.normalize("NFC", text)
     text = re.sub(r"<\|[^>]*\|>", "", text).replace("\ufffd", "").strip()
     # Add the missing space after Amharic punctuation.
     text = re.sub(r"([።፣፤፥፦?!])(?=[\u1200-\u135A])", r"\1 ", text)
-    # Collapse a word repeated back to back.
-    text = re.sub(r"(?<!\S)([^\W\d]\S*)(?:[ \t]+\1)+(?!\S)", r"\1", text)
+    text = remove_repeats(text)
     # Put list items on their own lines.
     text = re.sub(r"(?<=[።፦:?!.])[ \t]+(?=(?:\d{1,2}[.)]|[•*])[ \t]+\D)", "\n", text)
     text = re.sub(r"(?m)^[•*]\s+", "- ", text)
