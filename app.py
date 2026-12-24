@@ -15,12 +15,12 @@ st.set_page_config(page_title="Amharic Legal Assistant", page_icon="⚖️",
 
 MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
 N_THREADS = 2
-MAX_NEW_TOKENS = 180
+MAX_NEW_TOKENS = 350
 MAX_INPUT_TOKENS = 1024 - MAX_NEW_TOKENS
 CHUNK_WORDS = 100
 CHUNK_OVERLAP = 20
 TOP_K = 4
-MAX_CONTEXT_TOKENS = 600
+MAX_CONTEXT_TOKENS = 450
 
 st.markdown("""
 <style>
@@ -90,16 +90,28 @@ def retrieve(question):
 
 
 def build_messages(question, context):
-    # Short instructions suit a 400M model and leave room for the documents.
+    # The model card shows a single user turn with no system prompt.
     if re.search(r"[\u1200-\u137F]", question):
-        system = ("አንተ የሕግ ሰነድ ረዳት ነህ። ከታች በቀረበው ጽሑፍ ላይ ብቻ ተመስርተህ "
-                  "ግልጽና አጭር መልስ በአማርኛ ስጥ። መረጃው ከሌለ እንደሌለ ተናገር።")
-        user = f"ጽሑፍ፦\n{context}\n\nጥያቄ፦ {question}"
+        user = f"{context}\n\nከላይ ባለው ጽሑፍ መሠረት በዝርዝር መልስ፦ {question}"
     else:
-        system = ("You are a legal document assistant. Answer clearly and briefly "
-                  "using only the text provided. If it does not contain the answer, say so.")
-        user = f"Text:\n{context}\n\nQuestion: {question}"
-    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+        user = f"{context}\n\nUsing the text above, answer in detail: {question}"
+    return [{"role": "user", "content": user if context else question}]
+
+
+def key_sentences(question, results, limit=4):
+    # Exact sentences from the documents that best match the question.
+    sentences = list(dict.fromkeys(
+        s.strip() for r in results
+        for s in re.split(r"(?<=[።?!])\s*|(?<=\D\.)\s+", r["text"])
+        if len(s.strip()) > 25))
+    if not sentences:
+        return []
+    vectorizer = st.session_state.vectorizer
+    scores = cosine_similarity(
+        vectorizer.transform([normalize_text(question)]),
+        vectorizer.transform(sentences)).flatten()
+    best = sorted(i for i in np.argsort(scores)[::-1][:limit] if scores[i] > 0)
+    return [sentences[i] for i in best]
 
 
 def encode_prompt(question, context, tokenizer):
@@ -112,7 +124,7 @@ def build_context(question, results, tokenizer):
     used_by_prompt = encode_prompt(question, "", tokenizer)["input_ids"].shape[1]
     remaining = min(MAX_CONTEXT_TOKENS, MAX_INPUT_TOKENS - used_by_prompt - 16)
     parts, used = [], []
-    for result in results:
+    for result in results[:2]:
         if remaining < 40:
             break
         tokens = tokenizer.encode(result["text"], add_special_tokens=False)[:remaining]
@@ -160,7 +172,7 @@ def generate_answer(question, context, model, tokenizer):
     pad_id = tokenizer.pad_token_id
     output = model.generate(
         **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
-        repetition_penalty=1.15, no_repeat_ngram_size=6,
+        repetition_penalty=1.1, min_new_tokens=40,
         eos_token_id=list(stop_ids),
         pad_token_id=pad_id if pad_id is not None else tokenizer.eos_token_id,
         use_cache=True)
@@ -251,7 +263,8 @@ else:
                         answer = generate_answer(question, context, model, tokenizer)
                     if answer:
                         st.session_state.history.append(
-                            {"question": question, "answer": answer, "sources": used})
+                            {"question": question, "answer": answer, "sources": results,
+                             "excerpts": key_sentences(question, results)})
                     else:
                         st.warning("The model returned an empty answer. Try rephrasing.")
             except Exception as e:
@@ -267,6 +280,10 @@ else:
         with answer_tab:
             with st.container(key="answer"):
                 st.caption(latest["question"])
+                st.markdown("**From your documents**")
+                for sentence in latest["excerpts"]:
+                    st.markdown(f"> {sentence}")
+                st.markdown("**Model's summary (may be inaccurate)**")
                 st.markdown(latest["answer"])
                 st.caption(f"Based on: {sources}")
             st.caption("AI-generated. Check important points against the original legislation.")
