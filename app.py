@@ -4,22 +4,23 @@ import unicodedata
 
 import numpy as np
 import pymupdf
+import sentencepiece as spm
 import streamlit as st
 import torch
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
+from huggingface_hub import hf_hub_download
 from transformers import (AutoModelForCausalLM, LogitsProcessor,
                           LogitsProcessorList, NoRepeatNGramLogitsProcessor,
-                          PreTrainedTokenizerFast,
                           RepetitionPenaltyLogitsProcessor)
 
 st.set_page_config(page_title="Amharic Legal Assistant", page_icon="⚖️",
                    layout="wide", initial_sidebar_state="expanded")
 
-MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
+MODEL_REPO = "fidelizML/AmhariXLM-0.5B-v2"
 N_THREADS = 2
-MAX_NEW_TOKENS = 200
-MAX_INPUT_TOKENS = 1024 - MAX_NEW_TOKENS
+MAX_NEW_TOKENS = 250  # includes the model's <think> reasoning
+MAX_INPUT_TOKENS = 768 - MAX_NEW_TOKENS
 CHUNK_WORDS = 100
 CHUNK_OVERLAP = 20
 TOP_K = 4
@@ -55,14 +56,8 @@ section[data-testid="stSidebar"]{background:#eaeee8;border-right:1px solid #d8de
 @st.cache_resource(show_spinner="Loading Amharic language model...")
 def get_model():
     torch.set_num_threads(N_THREADS)
-    # Use tokenizer.json exactly as published. AutoTokenizer in Transformers 5
-    # can rebuild it wrongly, which loses spaces and garbles text.
-    tokenizer = PreTrainedTokenizerFast.from_pretrained(MODEL_REPO)
-    test = "ሰላም ለዓለም። የሥራ ውል"
-    decoded = tokenizer.decode(tokenizer.encode(test, add_special_tokens=False),
-                               clean_up_tokenization_spaces=False)
-    if decoded.strip() != test:
-        raise RuntimeError(f"Tokenizer is broken: {test!r} became {decoded!r}")
+    tokenizer = spm.SentencePieceProcessor(
+        model_file=hf_hub_download(MODEL_REPO, "tokenizer.model"))
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_REPO, torch_dtype=torch.float32, low_cpu_mem_usage=True)
     model.to("cpu")
@@ -109,15 +104,14 @@ def split_sentences(text):
             if s.strip()]
 
 
-def build_messages(question, context):
-    # The model card shows a single user turn with no system prompt.
-    if not context:
-        user = question
-    elif re.search(r"[\u1200-\u137F]", question):
-        user = f"{context}\n\nከላይ ባለው ጽሑፍ መሠረት መልስ፦ {question}"
-    else:
-        user = f"{context}\n\nUsing the text above, answer: {question}"
-    return [{"role": "user", "content": user}]
+def prepare_text(text):
+    # The model expects numbers as paired tokens: 2344 -> <N23><N44>.
+    def split(match):
+        n = match.group(0)
+        first = len(n) % 2 or 2
+        parts = [n[:first]] + [n[i:i + 2] for i in range(first, len(n), 2)]
+        return "".join(f"<N{p}>" for p in parts)
+    return re.sub(r"(?<!\d)\d+", split, text)
 
 
 def key_sentences(question, results, limit=4):
@@ -135,23 +129,21 @@ def key_sentences(question, results, limit=4):
 
 
 def encode_prompt(question, context, tokenizer):
-    return tokenizer.apply_chat_template(
-        build_messages(question, context), add_generation_prompt=True,
-        tokenize=True, return_dict=True, return_tensors="pt")
+    # Completion format from the model card: no chat markers, no BOS.
+    prompt = f"{context}\n{question.strip()}\n" if context else f"{question.strip()}\n"
+    return tokenizer.encode(prepare_text(prompt), out_type=int)
 
 
 def build_context(question, sentences, tokenizer):
-    used_by_prompt = encode_prompt(question, "", tokenizer)["input_ids"].shape[1]
+    used_by_prompt = len(encode_prompt(question, "", tokenizer))
     remaining = min(MAX_CONTEXT_TOKENS, MAX_INPUT_TOKENS - used_by_prompt - 32)
     parts = []
     for sentence in sentences:
-        tokens = tokenizer.encode(sentence, add_special_tokens=False)
-        if len(tokens) > remaining:
-            if not parts and remaining > 40:  # one very long sentence
-                parts.append(tokenizer.decode(tokens[:remaining]).rstrip("\ufffd"))
+        size = len(tokenizer.encode(prepare_text(sentence), out_type=int))
+        if size > remaining:
             break
         parts.append(sentence)
-        remaining -= len(tokens) + 1
+        remaining -= size + 1
     return " ".join(parts)
 
 
@@ -207,29 +199,28 @@ class GeneratedOnly(LogitsProcessor):
 
 @torch.inference_mode()
 def generate_answer(question, context, model, tokenizer):
-    inputs = encode_prompt(question, context, tokenizer)
-    length = inputs["input_ids"].shape[1]
+    prompt_ids = encode_prompt(question, context, tokenizer)
+    length = len(prompt_ids)
     if length > MAX_INPUT_TOKENS:
         raise ValueError("Your question is too long. Please shorten it.")
-    stop_ids = {tokenizer.eos_token_id}
-    for marker in ("<|eot_id|>", "<|im_end|>", "<|end_of_text|>"):
-        stop_ids.add(tokenizer.convert_tokens_to_ids(marker))
-    stop_ids -= {None, tokenizer.unk_token_id}
-    pad_id = tokenizer.pad_token_id
+    input_ids = torch.tensor([prompt_ids])
     output = model.generate(
-        **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
+        input_ids=input_ids, attention_mask=torch.ones_like(input_ids),
+        max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
         repetition_penalty=1.0,  # replaced by the processors below
         logits_processor=LogitsProcessorList([
-            GeneratedOnly(length, RepetitionPenaltyLogitsProcessor(1.15)),
+            GeneratedOnly(length, RepetitionPenaltyLogitsProcessor(1.1)),
             GeneratedOnly(length, NoRepeatNGramLogitsProcessor(8)),
         ]),
-        eos_token_id=list(stop_ids),
-        pad_token_id=pad_id if pad_id is not None else tokenizer.eos_token_id,
+        eos_token_id=model.config.eos_token_id,
+        pad_token_id=model.config.pad_token_id,
         use_cache=True)
-    new_ids = output[0, length:]
-    hit_limit = len(new_ids) >= MAX_NEW_TOKENS and int(new_ids[-1]) not in stop_ids
-    text = tokenizer.decode(new_ids, skip_special_tokens=True,
-                            clean_up_tokenization_spaces=False)
+    new_ids = output[0, length:].tolist()
+    hit_limit = (len(new_ids) >= MAX_NEW_TOKENS
+                 and new_ids[-1] != model.config.eos_token_id)
+    text = re.sub(r"<N(\d{1,2})>", r"\1", tokenizer.decode(new_ids))
+    # Hide the reasoning block, including one that was cut off.
+    text = re.sub(r"<think>.*?(?:</think>|$)", "", text, flags=re.S)
     return polish_answer(text, hit_limit)
 
 
@@ -286,7 +277,7 @@ with st.sidebar:
         st.session_state.update(empty_library())
         st.rerun()
 
-    st.caption("Model: Llama 3.2 400M Amharic Instruct")
+    st.caption("Model: AmhariXLM 0.5B v2")
 
 if not st.session_state.chunks:
     st.markdown("### Start with your documents")
