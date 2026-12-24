@@ -8,8 +8,9 @@ import streamlit as st
 import torch
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from transformers import (AutoModelForCausalLM, AutoTokenizer, LogitsProcessor,
+from transformers import (AutoModelForCausalLM, LogitsProcessor,
                           LogitsProcessorList, NoRepeatNGramLogitsProcessor,
+                          PreTrainedTokenizerFast,
                           RepetitionPenaltyLogitsProcessor)
 
 st.set_page_config(page_title="Amharic Legal Assistant", page_icon="⚖️",
@@ -54,7 +55,14 @@ section[data-testid="stSidebar"]{background:#eaeee8;border-right:1px solid #d8de
 @st.cache_resource(show_spinner="Loading Amharic language model...")
 def get_model():
     torch.set_num_threads(N_THREADS)
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_REPO, use_fast=True)
+    # Use tokenizer.json exactly as published. AutoTokenizer in Transformers 5
+    # can rebuild it wrongly, which loses spaces and garbles text.
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(MODEL_REPO)
+    test = "ሰላም ለዓለም። የሥራ ውል"
+    decoded = tokenizer.decode(tokenizer.encode(test, add_special_tokens=False),
+                               clean_up_tokenization_spaces=False)
+    if decoded.strip() != test:
+        raise RuntimeError(f"Tokenizer is broken: {test!r} became {decoded!r}")
     model = AutoModelForCausalLM.from_pretrained(
         MODEL_REPO, torch_dtype=torch.float32, low_cpu_mem_usage=True)
     model.to("cpu")
@@ -320,11 +328,11 @@ else:
         with answer_tab:
             with st.container(key="answer"):
                 st.caption(latest["question"])
+                st.markdown("**AI answer (may be inaccurate)**")
+                st.markdown(latest["answer"])
                 st.markdown("**From your documents**")
                 for sentence in latest["excerpts"]:
                     st.markdown(f"> {sentence}")
-                st.markdown("**Model's summary (may be inaccurate)**")
-                st.markdown(latest["answer"])
                 st.caption(f"Based on: {sources}")
             st.caption("AI-generated. Check important points against the original legislation.")
             st.download_button(
