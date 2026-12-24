@@ -23,9 +23,10 @@ from sklearn.metrics.pairwise import cosine_similarity
 # ============================================================
 
 st.set_page_config(
-    page_title="Amharic Legal Document Assistant",
+    page_title="Amharic Legal Assistant",
     page_icon="⚖️",
     layout="wide",
+    initial_sidebar_state="expanded",
 )
 
 MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
@@ -33,154 +34,276 @@ MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
 N_THREADS = 2
 
 MAX_NEW_TOKENS = 180
-
 MODEL_CONTEXT = 1024
-
 MAX_INPUT_TOKENS = MODEL_CONTEXT - MAX_NEW_TOKENS
 
 CHUNK_WORDS = 170
 CHUNK_OVERLAP = 30
 
 TOP_K = 4
-
 MAX_CONTEXT_TOKENS = 600
 
 
 # ============================================================
-# PAGE STYLING
+# CUSTOM UI
 # ============================================================
 
 st.markdown(
     """
     <style>
 
+    /* ------------------------------------------------
+       GLOBAL
+    ------------------------------------------------ */
+
     .stApp {
-        background-color: #f5f7fb !important;
-        color: #172b4d !important;
+        background: #f7f8fa;
+        color: #1e293b;
     }
 
     .block-container {
-        max-width: 1100px;
-        padding-top: 1.8rem;
+        max-width: 1200px;
+        padding-top: 2rem;
         padding-bottom: 3rem;
     }
 
-    /* Main text */
-    .stApp p,
-    .stApp label,
-    .stApp h1,
-    .stApp h2,
-    .stApp h3,
-    .stApp h4,
-    .stApp li {
+    html, body, [class*="css"] {
+        font-family: Inter, -apple-system, BlinkMacSystemFont,
+                     "Segoe UI", sans-serif;
+    }
+
+    /* ------------------------------------------------
+       HEADINGS
+    ------------------------------------------------ */
+
+    h1, h2, h3 {
         color: #172b4d !important;
+        font-weight: 650 !important;
+        letter-spacing: -0.4px;
     }
 
-    .main-title {
-        color: #17345c !important;
-        font-size: 2rem;
+    p, label, li {
+        color: #475569;
+    }
+
+    /* ------------------------------------------------
+       HEADER
+    ------------------------------------------------ */
+
+    .app-header {
+        padding: 8px 0 22px 0;
+    }
+
+    .app-title {
+        font-size: 29px;
         font-weight: 750;
-        margin-bottom: .2rem;
+        letter-spacing: -0.8px;
+        color: #17345c;
+        margin-bottom: 5px;
     }
 
-    .subtitle {
-        color: #526174 !important;
-        font-size: 1rem;
-        margin-bottom: 1.2rem;
+    .app-subtitle {
+        font-size: 14px;
+        color: #64748b;
+        line-height: 1.6;
     }
 
-    /* Sidebar */
+    .header-line {
+        height: 1px;
+        background: #e2e8f0;
+        margin-top: 18px;
+        margin-bottom: 24px;
+    }
+
+    /* ------------------------------------------------
+       SIDEBAR
+    ------------------------------------------------ */
+
     section[data-testid="stSidebar"] {
-        background-color: #edf1f7 !important;
+        background: #f0f3f8;
+        border-right: 1px solid #e2e8f0;
     }
 
-    section[data-testid="stSidebar"] p,
-    section[data-testid="stSidebar"] span,
-    section[data-testid="stSidebar"] label,
     section[data-testid="stSidebar"] h1,
     section[data-testid="stSidebar"] h2,
-    section[data-testid="stSidebar"] h3 {
-        color: #172b4d !important;
+    section[data-testid="stSidebar"] h3,
+    section[data-testid="stSidebar"] p,
+    section[data-testid="stSidebar"] span,
+    section[data-testid="stSidebar"] label {
+        color: #253b59 !important;
     }
 
-    /* Text area */
-    .stTextArea textarea {
-        background-color: #ffffff !important;
-        color: #172b4d !important;
-        border: 1px solid #cbd5e1 !important;
-        border-radius: 8px !important;
+    section[data-testid="stSidebar"] .stButton button {
+        width: 100%;
     }
 
-    .stTextArea textarea::placeholder {
-        color: #8995a5 !important;
-    }
+    /* ------------------------------------------------
+       BUTTONS
+    ------------------------------------------------ */
 
-    /* Buttons */
     .stButton > button {
-        background-color: #245da8 !important;
-        color: #ffffff !important;
-        border: none !important;
-        border-radius: 8px !important;
+        background: #245da8;
+        color: white !important;
+        border: 1px solid #245da8;
+        border-radius: 8px;
         font-weight: 600;
+        min-height: 42px;
+        transition: all 0.2s ease;
     }
 
-    .stButton > button p,
-    .stButton > button span {
-        color: #ffffff !important;
+    .stButton > button p {
+        color: white !important;
     }
 
     .stButton > button:hover {
-        background-color: #19477f !important;
+        background: #19477f;
+        border-color: #19477f;
+        color: white !important;
     }
 
-    /* Answer */
-    .answer-box {
-        background-color: #eaf2ff !important;
+    /* ------------------------------------------------
+       INPUTS
+    ------------------------------------------------ */
+
+    .stTextArea textarea {
+        background: white !important;
+        border: 1px solid #d5deea !important;
+        border-radius: 9px !important;
         color: #172b4d !important;
-        border: 1px solid #c5d7f0 !important;
-        border-left: 5px solid #2864b4 !important;
-        border-radius: 10px;
-        padding: 20px 22px;
-        line-height: 1.9;
-        font-size: 1.05rem;
+        font-size: 15px !important;
+        line-height: 1.7 !important;
+        padding: 13px !important;
+    }
+
+    .stTextArea textarea:focus {
+        border-color: #3978c7 !important;
+        box-shadow: 0 0 0 1px #3978c7 !important;
+    }
+
+    .stTextArea textarea::placeholder {
+        color: #94a3b8 !important;
+    }
+
+    /* ------------------------------------------------
+       ANSWER CARD
+    ------------------------------------------------ */
+
+    .answer-card {
+        background: white;
+        border: 1px solid #e2e8f0;
+        border-radius: 12px;
+        padding: 25px 28px;
+        margin-top: 12px;
+        margin-bottom: 18px;
+        box-shadow: 0 2px 8px rgba(15, 23, 42, 0.035);
+    }
+
+    .answer-label {
+        font-size: 12px;
+        text-transform: uppercase;
+        letter-spacing: 1px;
+        font-weight: 700;
+        color: #3978c7;
+        margin-bottom: 12px;
+    }
+
+    .answer-content {
+        color: #24364b;
+        font-size: 15px;
+        line-height: 1.95;
         overflow-wrap: anywhere;
         white-space: pre-wrap;
     }
 
-    .answer-box,
-    .answer-box * {
-        color: #172b4d !important;
+    /* ------------------------------------------------
+       DOCUMENT CARDS
+    ------------------------------------------------ */
+
+    .document-card {
+        background: white;
+        border: 1px solid #e2e8f0;
+        border-radius: 9px;
+        padding: 13px 15px;
+        margin-bottom: 9px;
     }
 
-    /* Expanders */
+    .document-name {
+        font-weight: 650;
+        color: #243b5a;
+        font-size: 13px;
+        overflow-wrap: anywhere;
+    }
+
+    .document-meta {
+        color: #8290a4;
+        font-size: 12px;
+        margin-top: 5px;
+    }
+
+    /* ------------------------------------------------
+       METRICS
+    ------------------------------------------------ */
+
+    div[data-testid="stMetric"] {
+        background: white;
+        padding: 15px;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+    }
+
+    div[data-testid="stMetricLabel"] {
+        color: #64748b !important;
+    }
+
+    div[data-testid="stMetricValue"] {
+        color: #1e3a5f !important;
+    }
+
+    /* ------------------------------------------------
+       EXPANDERS
+    ------------------------------------------------ */
+
     div[data-testid="stExpander"] {
-        background-color: #ffffff !important;
-        border: 1px solid #dce3ec !important;
-        border-radius: 8px;
+        background: white;
+        border: 1px solid #e2e8f0;
+        border-radius: 9px;
+        margin-bottom: 8px;
     }
 
-    div[data-testid="stExpander"] p,
-    div[data-testid="stExpander"] span {
-        color: #172b4d !important;
+    div[data-testid="stExpander"] summary {
+        color: #263d5b !important;
     }
 
-    /* File uploader */
+    /* ------------------------------------------------
+       FILE UPLOADER
+    ------------------------------------------------ */
+
     div[data-testid="stFileUploader"] {
-        background-color: #ffffff !important;
-        border-radius: 8px;
+        background: white;
+        border: 1px dashed #cbd5e1;
+        border-radius: 9px;
+        padding: 8px;
     }
 
-    div[data-testid="stFileUploader"] * {
-        color: #172b4d !important;
+    /* ------------------------------------------------
+       ALERTS
+    ------------------------------------------------ */
+
+    div[data-testid="stAlert"] {
+        border-radius: 9px;
     }
 
-    /* Alerts */
-    div[data-testid="stAlert"] p {
-        color: #172b4d !important;
-    }
+    /* ------------------------------------------------
+       FOOTER
+    ------------------------------------------------ */
 
-    hr {
-        border-color: #dce3ec !important;
+    .app-footer {
+        border-top: 1px solid #e2e8f0;
+        margin-top: 40px;
+        padding-top: 17px;
+        color: #94a3b8;
+        font-size: 12px;
+        text-align: center;
     }
 
     </style>
@@ -193,7 +316,8 @@ st.markdown(
 # MODEL LOADING
 # ============================================================
 
-@st.cache_resource(show_spinner="Downloading Amharic model...")
+@st.cache_resource(show_spinner="Loading Amharic language model...")
+
 def get_model():
 
     torch.set_num_threads(N_THREADS)
@@ -210,7 +334,6 @@ def get_model():
     )
 
     model.to("cpu")
-
     model.eval()
 
     return model, tokenizer
@@ -226,9 +349,7 @@ def normalize_text(text):
         return ""
 
     text = unicodedata.normalize("NFC", str(text))
-
     text = text.replace("\x00", " ")
-
     text = re.sub(r"\s+", " ", text)
 
     return text.strip()
@@ -254,7 +375,6 @@ def extract_pdf_text(pdf_bytes):
         )
 
         if text:
-
             pages.append({
                 "page": page_number + 1,
                 "text": text,
@@ -307,7 +427,7 @@ def create_chunks(pages, filename):
 
 
 # ============================================================
-# BUILD SEARCH INDEX
+# TF-IDF SEARCH INDEX
 # ============================================================
 
 def build_index(chunks):
@@ -334,7 +454,7 @@ def build_index(chunks):
 
 
 # ============================================================
-# RETRIEVAL
+# DOCUMENT RETRIEVAL
 # ============================================================
 
 def retrieve_documents(
@@ -367,7 +487,6 @@ def retrieve_documents(
             continue
 
         result = chunks[index].copy()
-
         result["score"] = float(scores[index])
 
         results.append(result)
@@ -382,13 +501,12 @@ def retrieve_documents(
 def build_context(results, tokenizer):
 
     context_parts = []
-
     used_tokens = 0
 
     for result in results:
 
         source = (
-            f"[Document: {result['filename']}, "
+            f"[Source: {result['filename']}, "
             f"Page: {result['page']}]\n"
         )
 
@@ -404,9 +522,7 @@ def build_context(results, tokenizer):
         if remaining <= 0:
             break
 
-        if len(tokens) > remaining:
-
-            tokens = tokens[:remaining]
+        tokens = tokens[:remaining]
 
         if not tokens:
             continue
@@ -424,37 +540,68 @@ def build_context(results, tokenizer):
 
 
 # ============================================================
-# BUILD CHAT PROMPT
+# IMPROVED LEGAL ANSWERING PROMPT
 # ============================================================
 
 def build_messages(question, context):
 
     system_message = """
-You are an Amharic and English legal document assistant.
+You are a professional Amharic and English legal document
+assistant specializing in Ethiopian legal documents.
 
-Your task is to answer questions using the supplied legal documents.
+Your responsibility is to provide accurate, clear, and
+well-organized answers based strictly on the supplied
+document excerpts.
 
-Instructions:
-1. Answer in the same language as the user's question.
-2. Use clear, natural, understandable language.
-3. Base your answer on the provided documents.
-4. Do not invent legal articles, provisions, dates, or facts.
-5. If the documents do not contain the answer, explicitly say so.
-6. Explain relevant legal provisions in simple language.
-7. Be concise but provide enough detail to answer the question.
-8. Distinguish between what the document explicitly states and your explanation.
+LANGUAGE:
+- Answer in the same language as the user's question.
+- Use natural, grammatically correct Amharic or English.
+- Avoid unnecessary technical language.
+- Explain difficult legal terminology in simple language.
+
+ACCURACY:
+- Use only information supported by the supplied excerpts.
+- Never invent legal provisions, article numbers, dates,
+  institutions, or legal requirements.
+- Never assume that missing information exists.
+- If the documents do not provide sufficient information,
+  clearly acknowledge this limitation.
+- Distinguish documented facts from your explanations.
+
+ANSWER STRUCTURE:
+- Start with a direct answer to the question.
+- Use short paragraphs and logical organization.
+- Use headings only when they improve readability.
+- Use numbered lists for procedures or sequential steps.
+- Use bullet points for multiple requirements or conditions.
+- Explain relevant legal provisions in understandable terms.
+- Avoid repeating the same information.
+- Do not produce unnecessary introductions or conclusions.
+
+SOURCE REFERENCES:
+- Reference the supplied document and page when possible.
+- Use the source labels exactly as provided.
+- Do not invent citations.
+
+OUTPUT QUALITY:
+- Write in a professional, neutral, informative tone.
+- Avoid conversational filler.
+- Avoid excessive repetition.
+- Keep the answer concise but sufficiently detailed.
+- Do not include unsupported legal advice.
 """
 
     user_message = f"""
-LEGAL DOCUMENT EXCERPTS:
+DOCUMENT EXCERPTS:
 
 {context}
 
-QUESTION:
+USER QUESTION:
 
 {question}
 
-Provide an accurate answer based on the excerpts above.
+Write a clear, professionally structured answer using
+the instructions above.
 """
 
     return [
@@ -474,6 +621,7 @@ Provide an accurate answer based on the excerpts above.
 # ============================================================
 
 @torch.inference_mode()
+
 def generate_answer(
     question,
     context,
@@ -486,7 +634,6 @@ def generate_answer(
         context,
     )
 
-    # Use the model's official chat template.
     inputs = tokenizer.apply_chat_template(
         messages,
         add_generation_prompt=True,
@@ -496,17 +643,13 @@ def generate_answer(
     )
 
     input_ids = inputs["input_ids"]
-
     attention_mask = inputs.get("attention_mask")
 
-    # Preserve the end of the prompt, where the question
-    # and generation instructions are located.
     if input_ids.shape[1] > MAX_INPUT_TOKENS:
 
         input_ids = input_ids[:, -MAX_INPUT_TOKENS:]
 
         if attention_mask is not None:
-
             attention_mask = attention_mask[
                 :, -MAX_INPUT_TOKENS:
             ]
@@ -516,7 +659,6 @@ def generate_answer(
     }
 
     if attention_mask is not None:
-
         generation_inputs["attention_mask"] = attention_mask
 
     output = model.generate(
@@ -532,9 +674,11 @@ def generate_answer(
 
         eos_token_id=tokenizer.eos_token_id,
 
-        pad_token_id=tokenizer.pad_token_id
-        if tokenizer.pad_token_id is not None
-        else tokenizer.eos_token_id,
+        pad_token_id=(
+            tokenizer.pad_token_id
+            if tokenizer.pad_token_id is not None
+            else tokenizer.eos_token_id
+        ),
 
         use_cache=True,
     )
@@ -548,9 +692,7 @@ def generate_answer(
         skip_special_tokens=True,
     )
 
-    answer = normalize_text(answer)
-
-    return answer
+    return normalize_text(answer)
 
 
 # ============================================================
@@ -568,7 +710,6 @@ DEFAULT_STATE = {
 for key, value in DEFAULT_STATE.items():
 
     if key not in st.session_state:
-
         st.session_state[key] = value
 
 
@@ -577,21 +718,24 @@ for key, value in DEFAULT_STATE.items():
 # ============================================================
 
 st.markdown(
-    '<div class="main-title">'
-    '⚖️ Amharic Legal Document Assistant'
-    '</div>',
+    """
+    <div class="app-header">
+
+        <div class="app-title">
+            ⚖️ Amharic Legal Document Assistant
+        </div>
+
+        <div class="app-subtitle">
+            Search, understand, and ask questions about
+            Ethiopian legal documents in Amharic or English.
+        </div>
+
+    </div>
+
+    <div class="header-line"></div>
+    """,
     unsafe_allow_html=True,
 )
-
-st.markdown(
-    '<div class="subtitle">'
-    'Upload Ethiopian legal documents and ask questions '
-    'in Amharic or English.'
-    '</div>',
-    unsafe_allow_html=True,
-)
-
-st.divider()
 
 
 # ============================================================
@@ -600,10 +744,14 @@ st.divider()
 
 with st.sidebar:
 
-    st.header("Legal Documents")
+    st.markdown("## Document Library")
+
+    st.caption(
+        "Upload and process your legal PDF documents."
+    )
 
     uploaded_files = st.file_uploader(
-        "Upload PDF documents",
+        "Upload PDF files",
         type=["pdf"],
         accept_multiple_files=True,
     )
@@ -625,11 +773,9 @@ with st.sidebar:
         else:
 
             all_chunks = []
-
             processed_documents = []
 
             progress = st.progress(0)
-
             status = st.empty()
 
             for i, uploaded_file in enumerate(uploaded_files):
@@ -637,12 +783,12 @@ with st.sidebar:
                 try:
 
                     status.write(
-                        f"Processing {uploaded_file.name}..."
+                        f"Reading {uploaded_file.name}..."
                     )
 
-                    pdf_bytes = uploaded_file.getvalue()
-
-                    pages = extract_pdf_text(pdf_bytes)
+                    pages = extract_pdf_text(
+                        uploaded_file.getvalue()
+                    )
 
                     chunks = create_chunks(
                         pages,
@@ -660,7 +806,7 @@ with st.sidebar:
                 except Exception as e:
 
                     st.error(
-                        f"Error processing "
+                        f"Could not process "
                         f"{uploaded_file.name}: {e}"
                     )
 
@@ -679,101 +825,165 @@ with st.sidebar:
                 )
 
                 st.session_state.chunks = all_chunks
-
                 st.session_state.vectorizer = vectorizer
-
                 st.session_state.matrix = matrix
-
                 st.session_state.documents = processed_documents
-
                 st.session_state.history = []
 
                 status.success(
-                    "Documents processed successfully!"
+                    "Document library is ready."
                 )
 
             else:
 
                 status.error(
-                    "No readable text found in the PDFs."
+                    "No readable text was found in the PDFs."
                 )
 
     st.divider()
 
-    st.subheader("Loaded Documents")
+    st.markdown("### Loaded Documents")
 
     if st.session_state.documents:
 
         for document in st.session_state.documents:
 
-            st.write(
-                f"📄 **{document['filename']}**"
+            st.markdown(
+                f"""
+                <div class="document-card">
+
+                    <div class="document-name">
+                        📄 {html.escape(document['filename'])}
+                    </div>
+
+                    <div class="document-meta">
+                        {document['pages']} pages
+                        · {document['chunks']} chunks
+                    </div>
+
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
 
-            st.caption(
-                f"{document['pages']} pages · "
-                f"{document['chunks']} chunks"
-            )
-
-        st.info(
-            f"Total chunks: {len(st.session_state.chunks)}"
+        st.caption(
+            f"{len(st.session_state.documents)} documents "
+            f"· {len(st.session_state.chunks)} total chunks"
         )
 
     else:
 
-        st.caption("No documents loaded yet.")
+        st.caption("No documents have been loaded.")
+
+    st.divider()
 
     if st.button(
-        "Clear Documents",
+        "Clear Document Library",
         use_container_width=True,
     ):
 
         st.session_state.chunks = []
-
         st.session_state.vectorizer = None
-
         st.session_state.matrix = None
-
         st.session_state.documents = []
-
         st.session_state.history = []
 
         st.rerun()
 
+    st.markdown("---")
+
+    st.caption("Language model")
+
+    st.caption("Llama 3.2 · 400M · Amharic Instruct")
+
 
 # ============================================================
-# MAIN QUESTION-ANSWERING INTERFACE
+# MAIN APPLICATION
 # ============================================================
 
 if not st.session_state.chunks:
 
+    st.markdown("### Document Question Answering")
+
+    st.write(
+        "Your document library is currently empty. "
+        "Upload your Ethiopian legal PDFs using the sidebar "
+        "to start asking questions."
+    )
+
     st.info(
-        "Upload and process your legal PDF documents "
-        "using the sidebar to get started."
+        "Supported languages: Amharic and English."
     )
 
 else:
 
-    st.subheader("Ask a Legal Question")
+    # --------------------------------------------------------
+    # LIBRARY OVERVIEW
+    # --------------------------------------------------------
 
-    question = st.text_area(
-        "Enter your question in Amharic or English:",
-        placeholder="የሥራ ውል ሕጋዊ መስፈርቶች ምንድናቸው?",
-        height=110,
+    st.markdown("### Document Overview")
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        st.metric(
+            "Documents",
+            len(st.session_state.documents),
+        )
+
+    with col2:
+        st.metric(
+            "Indexed passages",
+            len(st.session_state.chunks),
+        )
+
+    with col3:
+        st.metric(
+            "Supported languages",
+            "2",
+        )
+
+    st.divider()
+
+    # --------------------------------------------------------
+    # QUESTION INTERFACE
+    # --------------------------------------------------------
+
+    st.markdown("### Ask a Legal Question")
+
+    st.caption(
+        "Ask a question about the uploaded documents. "
+        "You can write in Amharic or English."
     )
 
-    ask_button = st.button(
-        "Generate Answer",
-        type="primary",
-        use_container_width=True,
-    )
+    with st.form("question_form"):
+
+        question = st.text_area(
+            "Your question",
+            placeholder=(
+                "የሥራ ውል ሕጋዊ መስፈርቶች ምንድናቸው?\n\n"
+                "Or ask in English..."
+            ),
+            height=115,
+            label_visibility="collapsed",
+        )
+
+        ask_button = st.form_submit_button(
+            "Generate Answer",
+            use_container_width=True,
+            type="primary",
+        )
+
+    # --------------------------------------------------------
+    # QUESTION PROCESSING
+    # --------------------------------------------------------
 
     if ask_button:
 
         if not question.strip():
 
             st.warning(
-                "Enter a question first."
+                "Enter a question before generating an answer."
             )
 
         else:
@@ -781,7 +991,7 @@ else:
             try:
 
                 with st.spinner(
-                    "Searching legal documents..."
+                    "Searching the uploaded legal documents..."
                 ):
 
                     results = retrieve_documents(
@@ -794,8 +1004,8 @@ else:
                 if not results:
 
                     st.warning(
-                        "No relevant passages were found "
-                        "in the uploaded documents."
+                        "No relevant passages were found. "
+                        "Try rephrasing your question."
                     )
 
                 else:
@@ -808,7 +1018,7 @@ else:
                     )
 
                     with st.spinner(
-                        "Generating answer..."
+                        "Preparing your answer..."
                     ):
 
                         answer = generate_answer(
@@ -827,38 +1037,11 @@ else:
 
                     else:
 
-                        st.markdown("### Answer")
-
-                        st.markdown(
-                            '<div class="answer-box">'
-                            + html.escape(answer)
-                            + '</div>',
-                            unsafe_allow_html=True,
-                        )
-
-                        st.markdown("### Retrieved Sources")
-
-                        for i, result in enumerate(results, 1):
-
-                            with st.expander(
-                                f"{i}. {result['filename']} "
-                                f"— Page {result['page']} "
-                                f"(Score: {result['score']:.3f})"
-                            ):
-
-                                st.write(result["text"])
-
                         st.session_state.history.append({
                             "question": question,
                             "answer": answer,
                             "sources": results,
                         })
-
-                        st.caption(
-                            "AI-generated answers may contain errors. "
-                            "Verify legal interpretations against "
-                            "the original legislation."
-                        )
 
             except Exception as e:
 
@@ -866,30 +1049,129 @@ else:
                     f"An error occurred: {str(e)}"
                 )
 
+    # --------------------------------------------------------
+    # DISPLAY LATEST ANSWER
+    # --------------------------------------------------------
+
+    if st.session_state.history:
+
+        latest = st.session_state.history[-1]
+
+        st.divider()
+
+        st.markdown("### Answer")
+
+        st.markdown(
+            """
+            <div class="answer-card">
+                <div class="answer-label">
+                    Legal document response
+                </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        st.markdown(
+            latest["answer"]
+        )
+
+        st.markdown(
+            "</div>",
+            unsafe_allow_html=True,
+        )
+
+        st.caption(
+            "AI-generated response. Verify important legal "
+            "interpretations against the original legislation."
+        )
+
+        # ----------------------------------------------------
+        # RETRIEVED SOURCES
+        # ----------------------------------------------------
+
+        st.markdown("### Retrieved Sources")
+
+        st.caption(
+            "The following passages were retrieved "
+            "to generate this answer."
+        )
+
+        for i, result in enumerate(
+            latest["sources"], 1
+        ):
+
+            with st.expander(
+                f"{i}. {result['filename']} "
+                f"· Page {result['page']} "
+                f"· Relevance {result['score']:.3f}"
+            ):
+
+                st.write(result["text"])
+
+        # ----------------------------------------------------
+        # DOWNLOAD ANSWER
+        # ----------------------------------------------------
+
+        answer_text = (
+            f"Question:\n{latest['question']}\n\n"
+            f"Answer:\n{latest['answer']}\n\n"
+            f"Sources:\n"
+        )
+
+        for source in latest["sources"]:
+
+            answer_text += (
+                f"- {source['filename']}, "
+                f"Page {source['page']}\n"
+            )
+
+        st.download_button(
+            "Download Answer",
+            data=answer_text,
+            file_name="legal_answer.txt",
+            mime="text/plain",
+        )
+
+    # --------------------------------------------------------
+    # QUESTION HISTORY
+    # --------------------------------------------------------
+
+    if len(st.session_state.history) > 1:
+
+        st.divider()
+
+        st.markdown("### Previous Questions")
+
+        for item in reversed(
+            st.session_state.history[:-1]
+        ):
+
+            with st.expander(
+                item["question"]
+            ):
+
+                st.markdown(item["answer"])
+
+                st.markdown("**Sources**")
+
+                for source in item["sources"]:
+
+                    st.caption(
+                        f"{source['filename']} "
+                        f"· Page {source['page']}"
+                    )
+
 
 # ============================================================
-# QUESTION HISTORY
+# FOOTER
 # ============================================================
 
-if st.session_state.history:
-
-    st.divider()
-
-    st.subheader("Previous Questions")
-
-    for item in reversed(
-        st.session_state.history[:-1]
-    ):
-
-        with st.expander(item["question"]):
-
-            st.write(item["answer"])
-
-            st.markdown("**Sources**")
-
-            for source in item["sources"]:
-
-                st.caption(
-                    f"{source['filename']} — "
-                    f"Page {source['page']}"
-                )
+st.markdown(
+    """
+    <div class="app-footer">
+        Amharic Legal Document Assistant
+        · Document-grounded question answering
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
