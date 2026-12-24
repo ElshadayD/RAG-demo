@@ -1,7 +1,11 @@
+
 streamlit
 pymupdf
 numpy
 scikit-learn
-huggingface-hub
---extra-index-url https://abetlen.github.io/llama-cpp-python/whl/cpu
-llama-cpp-python==0.3.16
+huggingface_hub
+transformers
+torch
+sentencepiece
+accelerate
+safetensors
