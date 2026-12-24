@@ -28,14 +28,13 @@ st.set_page_config(
     layout="wide",
 )
 
-MODEL_REPO = "rasyosef/Llama-3.2-1B-Amharic-Instruct"
+MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
 
 N_THREADS = 2
 
-MAX_NEW_TOKENS = 256
+MAX_NEW_TOKENS = 180
 
-# Llama 3.2 supports a much larger context window.
-MODEL_CONTEXT = 8192
+MODEL_CONTEXT = 1024
 
 MAX_INPUT_TOKENS = MODEL_CONTEXT - MAX_NEW_TOKENS
 
@@ -44,7 +43,7 @@ CHUNK_OVERLAP = 30
 
 TOP_K = 4
 
-MAX_CONTEXT_TOKENS = 5000
+MAX_CONTEXT_TOKENS = 600
 
 
 # ============================================================
@@ -194,7 +193,7 @@ st.markdown(
 # MODEL LOADING
 # ============================================================
 
-@st.cache_resource(show_spinner="Downloading Llama-3.2-1B-Amharic...")
+@st.cache_resource(show_spinner="Downloading Amharic model...")
 def get_model():
 
     torch.set_num_threads(N_THREADS)
@@ -436,16 +435,14 @@ You are an Amharic and English legal document assistant.
 Your task is to answer questions using the supplied legal documents.
 
 Instructions:
-
 1. Answer in the same language as the user's question.
 2. Use clear, natural, understandable language.
-3. Base your answer on the provided legal documents.
+3. Base your answer on the provided documents.
 4. Do not invent legal articles, provisions, dates, or facts.
 5. If the documents do not contain the answer, explicitly say so.
 6. Explain relevant legal provisions in simple language.
-7. Distinguish between what the document explicitly states and your explanation.
-8. Be concise but provide enough detail to answer the question.
-9. When possible, identify the relevant article or section.
+7. Be concise but provide enough detail to answer the question.
+8. Distinguish between what the document explicitly states and your explanation.
 """
 
     user_message = f"""
@@ -489,6 +486,7 @@ def generate_answer(
         context,
     )
 
+    # Use the model's official chat template.
     inputs = tokenizer.apply_chat_template(
         messages,
         add_generation_prompt=True,
@@ -501,7 +499,8 @@ def generate_answer(
 
     attention_mask = inputs.get("attention_mask")
 
-    # Keep the most recent portion of the prompt if necessary.
+    # Preserve the end of the prompt, where the question
+    # and generation instructions are located.
     if input_ids.shape[1] > MAX_INPUT_TOKENS:
 
         input_ids = input_ids[:, -MAX_INPUT_TOKENS:]
@@ -525,15 +524,11 @@ def generate_answer(
 
         max_new_tokens=MAX_NEW_TOKENS,
 
-        do_sample=True,
+        do_sample=False,
 
-        temperature=0.3,
+        repetition_penalty=1.1,
 
-        top_k=8,
-
-        top_p=0.8,
-
-        repetition_penalty=1.05,
+        no_repeat_ngram_size=3,
 
         eos_token_id=tokenizer.eos_token_id,
 
@@ -813,7 +808,7 @@ else:
                     )
 
                     with st.spinner(
-                        "Generating answer with Llama-3.2-1B-Amharic..."
+                        "Generating answer..."
                     ):
 
                         answer = generate_answer(
@@ -886,9 +881,7 @@ if st.session_state.history:
         st.session_state.history[:-1]
     ):
 
-        with st.expander(
-            item["question"]
-        ):
+        with st.expander(item["question"]):
 
             st.write(item["answer"])
 
