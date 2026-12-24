@@ -8,19 +8,22 @@ import streamlit as st
 import torch
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import (AutoModelForCausalLM, AutoTokenizer, LogitsProcessor,
+                          LogitsProcessorList, NoRepeatNGramLogitsProcessor,
+                          RepetitionPenaltyLogitsProcessor)
 
 st.set_page_config(page_title="Amharic Legal Assistant", page_icon="⚖️",
                    layout="wide", initial_sidebar_state="expanded")
 
 MODEL_REPO = "rasyosef/Llama-3.2-400M-Amharic-Instruct"
 N_THREADS = 2
-MAX_NEW_TOKENS = 350
+MAX_NEW_TOKENS = 200
 MAX_INPUT_TOKENS = 1024 - MAX_NEW_TOKENS
 CHUNK_WORDS = 100
 CHUNK_OVERLAP = 20
 TOP_K = 4
 MAX_CONTEXT_TOKENS = 450
+MIN_SCORE = 0.05  # raise if unrelated passages still get through
 
 st.markdown("""
 <style>
@@ -61,6 +64,8 @@ def get_model():
 
 def normalize_text(text):
     text = unicodedata.normalize("NFC", str(text or "")).replace("\x00", " ")
+    # Old Ethiopic punctuation: "፡፡" is a full stop, "፡" separates words.
+    text = text.replace("፡፡", "። ").replace("፡-", "፦").replace("፡", " ")
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -68,7 +73,9 @@ def process_pdf(pdf_bytes, filename):
     chunks, page_count = [], 0
     with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:
         for number, page in enumerate(document, 1):
-            words = normalize_text(page.get_text("text")).split()
+            # Word-level extraction splits words by their position on the page.
+            raw = " ".join(w[4] for w in page.get_text("words"))
+            words = normalize_text(raw).split()
             if not words:
                 continue
             page_count += 1
@@ -86,24 +93,29 @@ def retrieve(question):
         st.session_state.vectorizer.transform([normalize_text(question)]),
         st.session_state.matrix).flatten()
     return [{**st.session_state.chunks[i], "score": float(scores[i])}
-            for i in np.argsort(scores)[::-1][:TOP_K] if scores[i] > 0]
+            for i in np.argsort(scores)[::-1][:TOP_K] if scores[i] >= MIN_SCORE]
+
+
+def split_sentences(text):
+    return [s.strip() for s in re.split(r"(?<=[።?!])\s*|(?<=\D\.)\s+", text)
+            if s.strip()]
 
 
 def build_messages(question, context):
     # The model card shows a single user turn with no system prompt.
-    if re.search(r"[\u1200-\u137F]", question):
-        user = f"{context}\n\nከላይ ባለው ጽሑፍ መሠረት በዝርዝር መልስ፦ {question}"
+    if not context:
+        user = question
+    elif re.search(r"[\u1200-\u137F]", question):
+        user = f"{context}\n\nከላይ ባለው ጽሑፍ መሠረት መልስ፦ {question}"
     else:
-        user = f"{context}\n\nUsing the text above, answer in detail: {question}"
-    return [{"role": "user", "content": user if context else question}]
+        user = f"{context}\n\nUsing the text above, answer: {question}"
+    return [{"role": "user", "content": user}]
 
 
 def key_sentences(question, results, limit=4):
     # Exact sentences from the documents that best match the question.
     sentences = list(dict.fromkeys(
-        s.strip() for r in results
-        for s in re.split(r"(?<=[።?!])\s*|(?<=\D\.)\s+", r["text"])
-        if len(s.strip()) > 25))
+        s for r in results for s in split_sentences(r["text"]) if len(s) > 25))
     if not sentences:
         return []
     vectorizer = st.session_state.vectorizer
@@ -120,23 +132,28 @@ def encode_prompt(question, context, tokenizer):
         tokenize=True, return_dict=True, return_tensors="pt")
 
 
-def build_context(question, results, tokenizer):
+def build_context(question, sentences, tokenizer):
     used_by_prompt = encode_prompt(question, "", tokenizer)["input_ids"].shape[1]
-    remaining = min(MAX_CONTEXT_TOKENS, MAX_INPUT_TOKENS - used_by_prompt - 16)
-    parts, used = [], []
-    for result in results[:2]:
-        if remaining < 40:
+    remaining = min(MAX_CONTEXT_TOKENS, MAX_INPUT_TOKENS - used_by_prompt - 32)
+    parts = []
+    for sentence in sentences:
+        tokens = tokenizer.encode(sentence, add_special_tokens=False)
+        if len(tokens) > remaining:
+            if not parts and remaining > 40:  # one very long sentence
+                parts.append(tokenizer.decode(tokens[:remaining]).rstrip("\ufffd"))
             break
-        tokens = tokenizer.encode(result["text"], add_special_tokens=False)[:remaining]
-        parts.append(tokenizer.decode(tokens).rstrip("\ufffd"))
-        used.append(result)
-        remaining -= len(tokens) + 2
-    return "\n\n".join(parts), used
+        parts.append(sentence)
+        remaining -= len(tokens) + 1
+    return " ".join(parts)
 
 
 def polish_answer(text, hit_limit):
     text = unicodedata.normalize("NFC", text)
     text = re.sub(r"<\|[^>]*\|>", "", text).replace("\ufffd", "").strip()
+    # Add the missing space after Amharic punctuation.
+    text = re.sub(r"([።፣፤፥፦?!])(?=[\u1200-\u135A])", r"\1 ", text)
+    # Collapse a word repeated back to back.
+    text = re.sub(r"(?<!\S)([^\W\d]\S*)(?:[ \t]+\1)+(?!\S)", r"\1", text)
     # Put list items on their own lines.
     text = re.sub(r"(?<=[።፦:?!.])[ \t]+(?=(?:\d{1,2}[.)]|[•*])[ \t]+\D)", "\n", text)
     text = re.sub(r"(?m)^[•*]\s+", "- ", text)
@@ -144,9 +161,9 @@ def polish_answer(text, hit_limit):
     seen, lines = set(), []
     for line in text.split("\n"):
         kept = []
-        for sentence in re.split(r"(?<=[።?!])\s*|(?<=\D\.)\s+", line.strip()):
+        for sentence in split_sentences(line):
             key = re.sub(r"\W", "", sentence).lower()
-            if sentence and key not in seen:
+            if key not in seen:
                 kept.append(sentence)
                 seen.add(key)
         if kept:
@@ -160,25 +177,45 @@ def polish_answer(text, hit_limit):
     return re.sub(r"\n(?!- |\d{1,2}[.)])", "\n\n", text).strip()
 
 
+class GeneratedOnly(LogitsProcessor):
+    """Apply a repetition rule to the answer only, not to the prompt."""
+
+    def __init__(self, prompt_length, processor):
+        self.prompt_length = prompt_length
+        self.processor = processor
+
+    def __call__(self, input_ids, scores):
+        if input_ids.shape[1] <= self.prompt_length:
+            return scores
+        return self.processor(input_ids[:, self.prompt_length:], scores)
+
+
 @torch.inference_mode()
 def generate_answer(question, context, model, tokenizer):
     inputs = encode_prompt(question, context, tokenizer)
     length = inputs["input_ids"].shape[1]
     if length > MAX_INPUT_TOKENS:
         raise ValueError("Your question is too long. Please shorten it.")
-    stop_ids = {tokenizer.eos_token_id,
-                tokenizer.convert_tokens_to_ids("<|eot_id|>")}
+    stop_ids = {tokenizer.eos_token_id}
+    for marker in ("<|eot_id|>", "<|im_end|>", "<|end_of_text|>"):
+        stop_ids.add(tokenizer.convert_tokens_to_ids(marker))
     stop_ids -= {None, tokenizer.unk_token_id}
     pad_id = tokenizer.pad_token_id
     output = model.generate(
         **inputs, max_new_tokens=MAX_NEW_TOKENS, do_sample=False,
-        repetition_penalty=1.1, min_new_tokens=40,
+        repetition_penalty=1.0,  # replaced by the processors below
+        logits_processor=LogitsProcessorList([
+            GeneratedOnly(length, RepetitionPenaltyLogitsProcessor(1.15)),
+            GeneratedOnly(length, NoRepeatNGramLogitsProcessor(8)),
+        ]),
         eos_token_id=list(stop_ids),
         pad_token_id=pad_id if pad_id is not None else tokenizer.eos_token_id,
         use_cache=True)
     new_ids = output[0, length:]
     hit_limit = len(new_ids) >= MAX_NEW_TOKENS and int(new_ids[-1]) not in stop_ids
-    return polish_answer(tokenizer.decode(new_ids, skip_special_tokens=True), hit_limit)
+    text = tokenizer.decode(new_ids, skip_special_tokens=True,
+                            clean_up_tokenization_spaces=False)
+    return polish_answer(text, hit_limit)
 
 
 def empty_library():
@@ -258,13 +295,16 @@ else:
                     st.warning("No relevant passages found. Try rephrasing your question.")
                 else:
                     model, tokenizer = get_model()
-                    context, used = build_context(question, results, tokenizer)
+                    excerpts = key_sentences(question, results)
+                    # Give the small model only the best-matching sentences.
+                    context = build_context(
+                        question, excerpts or [results[0]["text"]], tokenizer)
                     with st.spinner("Preparing your answer..."):
                         answer = generate_answer(question, context, model, tokenizer)
                     if answer:
                         st.session_state.history.append(
                             {"question": question, "answer": answer, "sources": results,
-                             "excerpts": key_sentences(question, results)})
+                             "excerpts": excerpts})
                     else:
                         st.warning("The model returned an empty answer. Try rephrasing.")
             except Exception as e:
